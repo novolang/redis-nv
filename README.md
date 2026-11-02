@@ -8,12 +8,6 @@ This package speaks RESP2 and RESP3 in novo-lang: a codec that
 performs nothing, and a client over `std.net` built on it. It covers
 the commands, pub/sub, transactions, Lua scripts and cluster routing.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What the protocol is
 
 Everything on the wire is a **frame**: one type byte, then the frame's
@@ -112,10 +106,7 @@ fn main() [io, net, time]
                                 Ok(Some(v)) => println(bytes.to_str(v))
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: redis-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -208,8 +199,10 @@ socket.** That is the path for a proxy, a capture reader and a test.
    in any log. `rdcluster.crc16_xmodem` is the one this package uses.
 10. **The hash-tag rule is exact.** It is the first `{`, the first `}`
     after it, and the content between them must be non-empty. So
-    `{a}b{c}` hashes `a`, `foo{}bar` hashes the whole key, and
-    `foo{}{bar}` hashes `bar`. `rdcluster.hash_tag` is the rule, and
+    `{a}b{c}` hashes `a`, `foo{}bar` hashes the whole key, and so
+    does `foo{}{bar}`: the first pair decides even when it is empty,
+    as the cluster specification states. `rdcluster.hash_tag` is the
+    rule, and
     `rdcluster.same_slot` says whether a multi-key command's keys are
     all on one node.
 11. **A plain `SET` clears any expiry the key had.** `RdKeepTtl` is
@@ -301,9 +294,13 @@ socket.** That is the path for a proxy, a capture reader and a test.
 ## Tests
 
 ```bash
-novo test tests/rdresp_tests.nv      # 10 tests: the frames, both protocols
-novo test tests/rdcluster_tests.nv   #  8 tests: the slot, the tag, the redirections
-novo test tests/rdhost_tests.nv      # 10 tests: the client, pub/sub and transactions
+novo test tests/rdresp_tests.nv            # 10 tests: the frames, both protocols
+novo test tests/rdcluster_tests.nv         #  8 tests: the slot, the tag, the redirections
+novo test tests/rdhost_tests.nv            # 10 tests: the client, pub/sub and transactions
+novo test tests/redis_nv_edge_tests.nv     # 11 tests: the frames a length can lie
+                                           #   about, and a scripted server
+novo test tests/redis_nv_cover_tests.nv    # 18 tests: the lines the four above do not
+                                           #   reach, and a scripted transport
 ```
 
 The wire is Redis's own protocol specification, and the cluster
@@ -311,34 +308,37 @@ specification is where the slot arithmetic and the two redirections
 come from. `redis-rs` and `redis-py` are the reference
 implementations for the shape of the API.
 
-No test opens a socket. The suite checks the CRC against its published
-check value, `0x31C3` over `123456789`, and against CCITT-FALSE's
-`0x29B1` so the two cannot be confused. It checks the three hash-tag
-corners named in rule 10, that a push is not paired with a pending
-command, that all three spellings of null decode to one value, that a
-subscribe confirmation is not a message, that a null `EXEC` reply is
-read as contention rather than as an error, and that an error inside a
-successful `EXEC` is reported.
+The three suites above check the builders, the values and the codec,
+and need no server: the CRC against its published check value,
+`0x31C3` over `123456789`, and against CCITT-FALSE's `0x29B1` so the
+two cannot be confused; the three hash-tag corners named in rule 10;
+that a push is not paired with a pending command; that all three
+spellings of null decode to one value; that a subscribe confirmation
+is not a message; that a null `EXEC` reply is read as contention
+rather than as an error; and that an error inside a successful `EXEC`
+is reported.
 
-The tests compile today and fail at run, each on the
-`not implemented: redis-nv.<module>.<fn>` panic that is its body. That
-is the expected state of an interface release. They turn green one at
-a time as bodies land.
+`redis_nv_edge_tests.nv` is the complement, and it is where the
+connected paths run against a **scripted server on a loopback
+socket** rather than a real `redis-server`: a cell accepts the
+connection, reads the commands byte for byte off the wire and answers
+frames spelled out as literals. It pins the two answers a
+length-prefixed protocol tells apart (a null bulk string is not an
+empty one), a nested array, a `$` claiming two gigabytes over a
+truncated buffer (refused, not allocated), an error reply as a fault
+on a healthy connection that survives it, `SELECT` going out once at
+connect, a pipeline answered slot by slot with the failed command in
+its own slot, the deadline arithmetic, the three outcomes of `EXEC`,
+and a push arriving as a message where a deadline is not an error.
 
-## Implementation status
-
-Nothing is implemented. Every function below is a `todo()`.
-
-| Module | Public surface |
-| --- | --- |
-| `rdresp` | `frame_length`, `decode`, `encode`, `encode_null`, `is_push`, `is_error`, `is_resp3_only`, `type_byte`, `type_name`, `as_bulk`, `as_text`, `as_int`, `as_double`, `as_bool`, `as_list`, `as_pairs`, `as_fault` |
-| `rdcmd` | `command`, `command_text`, `encode`, `encode_pipeline`, `keys_of`, `name_of`; `hello`, `auth`, `ping`, `select_db`, `info`; `get`, `set`, `getdel`, `getex`, `del`, `exists`, `incrby`, `incrbyfloat`, `mget`, `mset`, `expire`, `ttl_ms`; `hget`, `hset`, `hdel`, `hgetall`, `hincrby`; `push`, `pop`, `blocking_pop`, `lrange`, `llen`; `sadd`, `srem`, `smembers`, `sismember`; `zadd`, `zscore`, `zrange`, `zrange_by_score`, `zrem`; `xadd`, `xrange`, `xread`, `xgroup_create`, `xreadgroup`, `xack`; `scan`, `scan_key` |
-| `rdclient` | `plain_transport`, `default_options`, `connect`, `close`, `protocol_of`, `call`, `pipeline`, `blocking_call`, `send`, `read_reply`, `take_pushes` |
-| `rdpubsub` | `requires_second_connection`, `allowed_while_subscribed`, `subscription`, `subscribe`, `psubscribe`, `ssubscribe`, `unsubscribe`, `punsubscribe`, `pump`, `drain`, `of_push`, `is_message`, `publish`, `spublish` |
-| `rdtx` | `transaction`, `watch`, `unwatch`, `watching`, `multi`, `queue`, `will_abort`, `exec`, `discard`, `reply_failed`, `failed_positions` |
-| `rdscript` | `digest_of`, `script`, `script_by_digest`, `cache`, `is_known`, `remember`, `forget`, `invalidate`, `evalsha`, `eval`, `eval_readonly`, `script_load`, `script_exists`, `script_flush`, `fcall`, `fcall_readonly`, `function_load` |
-| `rdcluster` | `slot_count`, `key_slot`, `hash_tag`, `crc16_xmodem`, `same_slot`, `command_slot`, `empty_map`, `cluster_shards`, `cluster_slots`, `asking`, `readonly`, `map_of_reply`, `owner_of`, `replicas_of`, `redirect_of`, `needs_asking`, `updates_map`, `with_moved`, `redirect_limit` |
-| `rderror` | `describe`, `of_error_reply`, `error_code`, `is_instruction`, `is_fatal`, `is_retryable` |
+`redis_nv_cover_tests.nv` covers the lines those four do not reach:
+the RESP3 type bytes nothing else decodes — an attribute frame, a
+double, a verbatim string, a big number, a set, a push — every fault's
+sentence, the command builders whose options the other suites never
+set, and the read paths a socket failure takes. It is also the only
+suite that pins an attribute `|` frame, which is what Redis 7 sends
+for client-side caching: it decodes as the reply it annotates, with
+the pairs beside it.
 
 ## Licence
 

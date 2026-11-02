@@ -1,0 +1,53 @@
+// hostile_tests.nv — RESP input built to nest without end, to announce
+// more than it holds, or to never finish a line.
+
+use std.bytes
+use std.test
+use std.list
+use rderror
+use rdresp
+
+fn repeated(piece: Str, times: Int) -> Bytes
+    var parts: [Bytes] = list.map(list.range(0, times), _ => bytes.from_str(piece))
+    bytes.concat(parts)
+
+fn refused(r: Result<?Int, rderror.RdFault>) -> Bool
+    match r
+        Err(_) => true
+        Ok(_)  => false
+
+@test
+fn test_arrays_nested_far_past_the_ceiling_are_refused() [io]
+    let deep = bytes.concat([repeated("*1\r\n", 5000), bytes.from_str(":1\r\n")])
+    test.assert(refused(rdresp.frame_length(deep, 0, 1048576)))
+    match rdresp.decode(deep, 0, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+@test
+fn test_attributes_chained_without_end_are_refused() [io]
+    let deep = bytes.concat([repeated("|0\r\n", 5000), bytes.from_str(":1\r\n")])
+    test.assert(refused(rdresp.frame_length(deep, 0, 1048576)))
+
+@test
+fn test_a_moderate_nesting_still_decodes() [io]
+    let ok = bytes.concat([repeated("*1\r\n", 20), bytes.from_str(":1\r\n")])
+    match rdresp.frame_length(ok, 0, 1048576)
+        Ok(Some(n)) => test.assert_eq(n, 84)
+        _           => test.assert(false)
+
+@test
+fn test_a_line_that_never_ends_is_refused() [io]
+    let long = bytes.concat([bytes.from_str("+"), repeated("a", 5000)])
+    test.assert(refused(rdresp.frame_length(long, 0, 1024)))
+    let short = bytes.from_str("+abc")
+    match rdresp.frame_length(short, 0, 1024)
+        Ok(None) => test.assert(true)
+        _        => test.assert(false)
+
+@test
+fn test_a_bulk_length_near_the_largest_int_waits_for_more() [io]
+    let big = bytes.from_str("$9223372036854775800\r\nabc")
+    match rdresp.frame_length(big, 0, 9223372036854775807)
+        Ok(None) => test.assert(true)
+        _        => test.assert(false)

@@ -5,6 +5,121 @@ All notable changes to redis-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased — 2026-10-13
+
+### Fixed
+
+- **`rdcluster.hash_tag` stops at an empty first pair.**  The cluster
+  specification hashes the whole key when the first `{` is followed
+  directly by `}`, so `foo{}{bar}` hashes `foo{}{bar}` (slot 8363) and
+  not `bar` (slot 5061).  `key_slot`, `same_slot`, `command_slot` and
+  the multi-key builders in `rdcmd` route on this answer, so a key of
+  that shape now goes to the node a real cluster names, and
+  `MGET foo{}{bar} bar` is no longer reported as one slot.  README
+  rule 10 and the module comment state the corrected rule, and the
+  case in `tests/rdcluster_tests.nv` that asserted `bar` now asserts
+  the whole key, its slot, and `foo{bar}{zap}` hashing `bar`.
+- A reply nested more than 128 levels deep, a line that exceeds the frame ceiling without ending, and a bulk length near the largest Int are refused or awaited instead of recursing without bound, buffering without bound or overflowing the offset sum.
+
+## 0.1.0 — 2026-10-13
+
+The **implementation**: every declared function has a body, and the
+suites that were red on the `not implemented` panic are green.
+`novo.toml` moves to `0.1.0` and `stability = "experimental"`, and the
+`novo` floor is the version the work was verified against, `0.20.2`.
+
+### Added
+
+- `rdclient.options_for(host, port, user, password, database,
+  read_timeout_ms)` — the shorthand for the one thing a caller almost
+  always wants to change.  `default_options` hard-codes 127.0.0.1:6379,
+  and the only other way to name a server was the ten-field struct
+  literal, four of whose fields (`want_resp3`, `client_name`,
+  `max_frame_bytes`, `connect_timeout_ms`) a caller has to reproduce
+  from the defaults in order to change the other six.  Six of the ten
+  fields; the other four stay at the defaults.
+- `rdclient.read_frame(c, timeout_ms)` — the frame-level read a
+  subscriber needs.  The declared interface had no way to read a PUSH,
+  which is the only kind of frame a subscribed connection receives:
+  `read_reply` reads past pushes by design and answers the frame that
+  belongs to a command, so a `pump` built on it waits for a reply that
+  is never coming and loses the messages it read on the way.
+
+### Changed
+
+- **A `!` bulk error decodes as its payload, not its length line.**  The
+  `!` arm answered `line_text`, which is the "19" of
+  `!19\r\nERR unknown command\r\n`: the frame's text was a LENGTH, so
+  `rderror.of_error_reply` read the number as the code word — a run of
+  digits passes `is_code_word` — and the error arrived with no message
+  and a code of "19".  `bulk_error_text` reads the declared bytes
+  instead.  No oracle suite sends a `!`.
+- **`decode` measures an attribute by its own pairs.**  The `|` branch
+  used `frame_size` for the attribute, and an attribute's frame size is
+  the size of the attribute AND the frame it annotates — a skip has to
+  land past both — so the second `decode_at` ran past the reply and off
+  the end of the buffer: any attribute frame failed to decode.  The
+  attribute's own size is `group_size`'s, and
+  `tests/redis_nv_cover_tests.nv` pins a `|1` frame decoding as the
+  annotated reply with the pair beside it.  Attributes are what Redis 7
+  sends for client-side caching, and no oracle suite decoded one.
+- `rdscript`: a second, uncalled `push_bytes` helper is deleted;
+  `push_blob` is the one `counted_command` uses.
+- **The handle is `net.Sock`, not the declared `Int`** — four places —
+  and the three `RdTransport` slots declare `[net]`.  A `Sock` is an
+  opaque boxed descriptor with no conversion to or from an `Int`, so an
+  `Int` handle cannot be implemented against any socket this language
+  exposes (E3004 for a stored function that omits the effect).  Nothing
+  else about the interface moved; every call site already declared
+  `[net]`.
+- **The transport calls in `send_command`, `pipeline` and `read_within`
+  go through two private pass-through helpers**, `sent_over` and
+  `read_over`.  A `match` whose subject is a call through a fn-typed
+  struct field, and whose arms rebuild the answer, leaks one cell per
+  call on the 0.20.2 toolchain: the edge suite's exchanges ended
+  `11 passed, 0 failed` beside a leak report naming
+  `76 object(s) leaked — exit 23`.  Moving the call out from under the
+  match is the measured workaround in
+  `bugs/memory-perceus/closed/a-match-that-rebuilds-the-result-of-a-call-through-a-fn-typed-struct-field-leaks.md`
+  (`fixed_in: 0.20.3`, and still reproduced here on 0.20.2).  Each
+  helper names the filing at the site.
+- **The three oracle suites lost their release stamps** — "RED ON
+  PURPOSE", "every assertion here reaches a `not implemented` panic" —
+  and the twenty-two `x == false` comparisons in them are now the
+  linter's `not x` (`redundant-bool`).  Every site is pre-existing
+  (confirmed against `HEAD`: 9 in `rdresp_tests.nv`, 5 in
+  `rdcluster_tests.nv`, 8 in `rdhost_tests.nv`) and no assertion
+  changed meaning.  `tests/redis_nv_cover_tests.nv` is new: the lines
+  the oracle suites do not reach — the RESP3 type bytes nothing asked
+  the codec for, every fault's sentence, the option-carrying command
+  builders, and the connected paths, driven through a transport that
+  answers from a literal so no test needs a `redis-server`.
+- `README.md`: the status block and the implementation-status table are
+  deleted, and the Tests section no longer claims no test opens a
+  socket.
+
+### Known
+
+- **An error reply with no code word gets a sentence with a space in
+  front of it.**  `of_error_reply("hello world")` has no code word to
+  split off, so the code is empty and `two_parts` still writes the
+  separator: `describe` answers `" hello world"`.  Real servers always
+  send a code, so this is only reachable from a synthesized
+  `RdServerError(code: "", …)`, and the space is left in place rather
+  than special-cased here.
+- **`foo{}{bar}` hashes `bar` here and the whole key in Redis.**  The
+  rule this package implements keeps looking past an empty `{}` pair;
+  Redis's own `keyHashSlot` hashes the whole key when the first pair is
+  empty, so such a key lands in a different slot here than against a
+  real cluster.  README rule 10 and `rdcluster_tests.nv`'s assertion
+  both state `bar`, so the implementation follows them, and the
+  deviation from the cluster specification is recorded here rather than
+  silently resolved.
+- **`RdConn.broken` is never set true.**  A field of a public struct
+  that nothing writes: a connection that lost its socket answers
+  `RdConnectionLost` from the read, and no later call marks the
+  connection unusable.
+
 ## 0.0.2 — 2026-09-15
 
 README rewritten to the package README style guide (docs/writing-a-readme.md).

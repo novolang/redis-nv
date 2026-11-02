@@ -1,0 +1,1051 @@
+// redis_nv_edge_tests.nv — the four things a length-prefixed, stateful
+// protocol makes easy to get wrong, and a scripted server on the other
+// side of a real loopback connection.
+//
+// THE ORACLE'S SUITES ASSERT BUILDERS AND VALUES.  `rdresp_tests.nv`
+// decodes the frames of the codec and `rdhost_tests.nv` asserts what a
+// command IS; by their own headers, every exchange is left to "a real
+// `redis-server`".  This file is the complement, in two halves.
+//
+// THE FRAMES, which need no server at all:
+//
+//   * A LENGTH IS THE WHOLE GAME.  `$0\r\n\r\n` and `$-1\r\n` are
+//     different answers and not two spellings of one; an array nests,
+//     and a null inside one stays null.
+//   * AND EVERY LENGTH IS CHECKED AGAINST THE BYTES PRESENT.  Every
+//     number in a frame is a number the WIRE supplies, so a header is
+//     a claim and never an instruction: a `$` claiming two gigabytes
+//     over a six-byte buffer is refused, not awaited and not
+//     allocated.
+//
+// THE EXCHANGES, which need one, and which are where this package's
+// connected paths are exercised for the first time:
+//
+//   * AN ERROR REPLY IS NOT A CONNECTION FAILURE.  `-ERR unknown
+//     command` arrives on a healthy socket, becomes a fault, and the
+//     next command goes out on the same connection.
+//   * THE CONNECTION IS STATEFUL AND THE PROTOCOL DOES NOT SAY SO.
+//     `SELECT` goes out once at connect and every later command rides
+//     that same socket; `MULTI` changes what the next replies MEAN —
+//     `QUEUED` instead of a result, then one array — and the three
+//     things `EXEC` can answer are three different outcomes, only one
+//     of which is a failure.
+//   * A PUSH IS NOT A REPLY, and a deadline is not an error.  The two
+//     halves of pumping a subscription.
+//
+// TWO CELLS AND NEVER ONE.  A socket cannot be answered from the
+// thread blocked reading it, so each exchange runs the client half on
+// a spawned cell while the test's own cell accepts, reads and answers.
+// Only an Int crosses a cell boundary (std.cell), so the client
+// reports with bits — see `bit` — and the assertion is named where the
+// bit is checked.  A zero answer is a client that failed at its first
+// step rather than a silent green.
+//
+// EVERY INPUT IS A LITERAL.  The bytes written to the socket are the
+// wire's own spelling — `+PONG\r\n`, `*-1\r\n` — and never an
+// encoder's answer, because a suite that builds its fixtures with the
+// code under test agrees with that code by construction and pins
+// nothing.
+
+use std.test
+use std.net
+use std.time
+use rderror
+use rdclient
+use rdcmd
+use rdpubsub
+use rdresp
+use rdtx
+
+// ── the frames ───────────────────────────────────────────────────────
+
+@test
+fn test_a_null_bulk_string_is_not_an_empty_one() [io]
+    // `$0\r\n\r\n` is a value of length zero — what `GET` answers for
+    // a key holding the empty string — and `$-1\r\n` is the absence of
+    // a value.  A decoder that folded one into the other turns "the
+    // key holds nothing" into "the key is not there", or the reverse,
+    // once per read.
+    test.case("an empty bulk string is a value, and its length is zero")
+    match rdresp.decode(bytes.from_str("$0\r\n\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert_eq(d.bytes, 6)
+            match d.frame
+                RdBulk(v) => test.assert_eq(bytes.len(v), 0)
+                _         => test.assert(false)
+            match rdresp.as_bulk(d.frame)
+                Ok(found) => test.assert_some(found)
+                Err(_)    => test.assert(false)
+
+    test.case("a null bulk string is the absence of one")
+    match rdresp.decode(bytes.from_str("$-1\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert_eq(d.bytes, 5)
+            match d.frame
+                RdNull => test.assert(true)
+                _      => test.assert(false)
+            match rdresp.as_bulk(d.frame)
+                Ok(found) => test.assert_none(found)
+                Err(_)    => test.assert(false)
+
+    test.case("and the two are different bytes, not two spellings of one answer")
+    match rdresp.encode(rdresp.RdBulk(v: bytes.zeros(0)), rdresp.RdResp2)
+        Err(_) => test.assert(false)
+        Ok(b)  => test.assert_eq(bytes.to_hex(b), bytes.to_hex(bytes.from_str("$0\r\n\r\n")))
+    test.assert_eq(bytes.to_hex(rdresp.encode_null(rdresp.RdResp2, false)),
+                   bytes.to_hex(bytes.from_str("$-1\r\n")))
+
+@test
+fn test_a_nested_array_is_read_all_the_way_down() [io]
+    // An array is not complete until its last element is, and an
+    // element may be another array — which is how `EXEC`, `XREAD` and
+    // every pipeline reply arrive.
+    let wire = bytes.from_str("*2\r\n*3\r\n:1\r\n:2\r\n:3\r\n$3\r\nabc\r\n")
+
+    test.case("the length of the frame is the length of the whole tree")
+    match rdresp.frame_length(wire, 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            match n
+                Some(size) => test.assert_eq(size, bytes.len(wire))
+                None       => test.assert(false)
+
+    test.case("and the outer array's first element is an array of three")
+    match rdresp.decode(wire, 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert_eq(d.bytes, bytes.len(wire))
+            match d.frame
+                RdArray(outer) =>
+                    test.assert_eq(list.len(outer), 2)
+                    match rdresp.as_list(list.get(outer, 0, rdresp.RdNull))
+                        Err(_)    => test.assert(false)
+                        Ok(inner) =>
+                            test.assert_eq(list.len(inner), 3)
+                            match rdresp.as_int(list.get(inner, 2, rdresp.RdNull))
+                                Ok(v)  => test.assert_eq(v, 3)
+                                Err(_) => test.assert(false)
+                    match rdresp.as_bulk(list.get(outer, 1, rdresp.RdNull))
+                        Ok(found) => test.assert_some(found)
+                        Err(_)    => test.assert(false)
+                _              => test.assert(false)
+
+    test.case("and a null inside an array is still not an empty string inside one")
+    // The pair from the first test, one level down, where a decoder
+    // that normalised either one shows up in one element of an `MGET`
+    // rather than in a whole reply.
+    match rdresp.decode(bytes.from_str("*2\r\n$-1\r\n$0\r\n\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            match d.frame
+                RdArray(items) =>
+                    test.assert_eq(list.len(items), 2)
+                    match rdresp.as_bulk(list.get(items, 0, rdresp.RdNull))
+                        Ok(found) => test.assert_none(found)
+                        Err(_)    => test.assert(false)
+                    match rdresp.as_bulk(list.get(items, 1, rdresp.RdNull))
+                        Ok(found) =>
+                            match found
+                                Some(v) => test.assert_eq(bytes.len(v), 0)
+                                None    => test.assert(false)
+                        Err(_)    => test.assert(false)
+                _              => test.assert(false)
+
+    test.case("and a null array is one element like any other")
+    let null_inside = bytes.from_str("*1\r\n*-1\r\n")
+    match rdresp.decode(null_inside, 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert_eq(d.bytes, bytes.len(null_inside))
+            match d.frame
+                RdArray(items) =>
+                    test.assert_eq(list.len(items), 1)
+                    match list.get(items, 0, rdresp.RdInt(v: 1))
+                        RdNull => test.assert(true)
+                        _      => test.assert(false)
+                _              => test.assert(false)
+
+@test
+fn test_a_length_is_checked_against_the_bytes_present() [io]
+    // THE SECURITY PROPERTY OF A LENGTH-PREFIXED PROTOCOL.  A `$`
+    // claiming two gigabytes over a six-byte buffer is refused, and
+    // the refusal carries the number it refused and the ceiling it
+    // refused it under.
+    test.case("a declared length past the ceiling is refused, not allocated")
+    match rdresp.frame_length(bytes.from_str("$2147483647\r\n"), 0, 536870912)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                RdFrameTooLarge(declared, limit) =>
+                    test.assert_eq(declared, 2147483647)
+                    test.assert_eq(limit, 536870912)
+                _                                => test.assert(false)
+
+    test.case("and the same header under a one-byte ceiling is the same refusal")
+    match rdresp.frame_length(bytes.from_str("$2147483647\r\n"), 0, 1)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("a length under the ceiling with the bytes still on their way is INCOMPLETE")
+    // The other half of the same check, and the state a read loop is
+    // in most of the time: the header is honest and the payload has
+    // not arrived.  A client that refused this could not read a large
+    // value at all.
+    match rdresp.frame_length(bytes.from_str("$1000000\r\nx"), 0, 536870912)
+        Err(_) => test.assert(false)
+        Ok(n)  => test.assert_none(n)
+
+    test.case("and decoding one is refused rather than read past the end of the buffer")
+    match rdresp.decode(bytes.from_str("$1000000\r\nx"), 0, 536870912)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f
+                RdBadFrame(offset, detail) =>
+                    test.assert_eq(offset, 0)
+                    test.assert(str.len(detail) > 0)
+                _                          => test.assert(false)
+
+    test.case("a payload one byte short of its header is the same refusal")
+    match rdresp.decode(bytes.from_str("$5\r\nabc"), 0, 1048576)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("and a negative length that is not the null spelling is refused")
+    match rdresp.decode(bytes.from_str("$-2\r\n"), 0, 1048576)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+// ── the client half, and the bits it reports ─────────────────────────
+
+// `1 << n`, for a report that has to cross a cell boundary as an Int.
+fn bit(n: Int) -> Int
+    1 << n
+
+// True when the report is EXACTLY the bits asked for — a bit set that
+// the test did not name is a client that did something unexpected, and
+// a bit missing is the assertion the test is named for.
+fn all_set(report: Int, bits: [Int]) -> Bool
+    var want = 0
+    for b in bits
+        want = want + b
+    report == want
+
+// One whole frame off the socket, or `None` when the peer stopped
+// talking before one arrived.
+//
+// The server half of these tests is built out of the codec's public
+// framing call and not out of the client's private read loop, so that
+// the two halves are not each other's oracle.
+fn read_a_frame(peer: net.Sock) -> ?Bytes [net]
+    // A BYTE AT A TIME.  A reader that takes a chunk bigger than the
+    // frame it is completing swallows whatever followed it in the same
+    // segment, and a pipeline arrives as exactly that: three commands
+    // written before any is answered, with nowhere here to keep the
+    // surplus between calls.  Reading no more than the frame needs is
+    // what makes "the next command" mean the next command.
+    var buf = bytes.zeros(0)
+    loop
+        match rdresp.frame_length(buf, 0, 1048576)
+            Err(_) =>
+                return None
+            Ok(n)  =>
+                match n
+                    Some(size) =>
+                        return Some(bytes.slice(buf, 0, size))
+                    None       =>
+                        match net.recv_bytes(peer, 1)
+                            None    =>
+                                return None
+                            Some(m) =>
+                                buf = bytes.concat([buf, m])
+
+// One element of a command as text.
+fn word_of(f: rdresp.RdFrame) -> Str
+    match rdresp.as_bulk(f)
+        Err(_)    => rdresp.type_name(f)
+        Ok(found) =>
+            match found
+                Some(v) => bytes.to_str(v)
+                None    => ""
+
+// The next command's words, or `None` when the peer stopped talking.
+fn read_command(peer: net.Sock) -> ?[Str] [net]
+    match read_a_frame(peer)
+        None        => None
+        Some(frame) =>
+            match rdresp.decode(frame, 0, 1048576)
+                Err(_) => None
+                Ok(d)  =>
+                    match rdresp.as_list(d.frame)
+                        Err(_)    => None
+                        Ok(items) =>
+                            var words: [Str] = list.map(list.range(0, list.len(items)),
+                                i => word_of(list.get(items, i, rdresp.RdNull)))
+                            Some(words)
+
+// The words joined by `+`, or `NONE` — what the wire assertions are
+// made on, so a failure prints the command that actually arrived
+// rather than "expected true but got false".
+fn tag_of(words: ?[Str]) -> Str
+    match words
+        None     => "NONE"
+        Some(ws) =>
+            var tag = ""
+            for i in 0..list.len(ws)
+                if i > 0
+                    tag = tag + "+"
+                tag = tag + list.get(ws, i, "")
+            tag
+
+// Write bytes the peer will read, and say whether they all went.
+fn say(peer: net.Sock, text: Str) -> Bool [net]
+    net.send_bytes(peer, bytes.from_str(text))
+
+// The `HELLO 3` reply: a RESP3 map with the version in it, which is
+// what `connect` reads the server's version out of.
+fn hello_reply() -> Str
+    "%1\r\n$7\r\nversion\r\n$5\r\n8.0.0\r\n"
+
+// A pushed three-element frame — how RESP3 delivers everything that
+// arrives without having been asked for.
+fn push3(kind: Str, channel: Str, tail: Str) -> Str
+    let head = ">3\r\n$" + str.from_int(str.len(kind)) + "\r\n" + kind
+    let mid = "\r\n$" + str.from_int(str.len(channel)) + "\r\n" + channel
+    head + mid + "\r\n" + tail + "\r\n"
+
+// What a fault says about itself, as bits.
+fn fault_bits(f: rderror.RdFault) -> Int
+    var flags = 0
+    if not rderror.is_fatal(f)
+        flags = flags + bit(2)
+    if not rderror.is_instruction(f)
+        flags = flags + bit(3)
+    match f
+        RdServerError(code, _) =>
+            if code == "ERR"
+                flags = flags + bit(4)
+        _                      =>
+            // Another variant is not the one this test is about, and
+            // the bits above already say which properties held.
+            flags = flags + 0
+    flags
+
+// ── an error reply on a healthy socket ───────────────────────────────
+
+// Connect, send a command the server refuses, and send another one.
+//
+// The second command IS the assertion: a client that read the error
+// reply as a broken connection never sends it, and the test's own cell
+// is waiting for it on the wire.
+fn a_refused_command_over(port: Int) -> Int [io, net, time, ipc]
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 5000),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            var report = bit(0)
+            match rdclient.call(c, rdcmd.command_text(["FOO"], [], ""))
+                Ok(_)  =>
+                    report = report + 0
+                Err(f) =>
+                    report = report + bit(1) + fault_bits(f)
+            match rdclient.call(c, rdcmd.ping("still-here"))
+                Ok(r)  =>
+                    report = report + bit(5)
+                    match rdresp.as_text(r.reply)
+                        Err(_)    =>
+                            report = report + 0
+                        Ok(found) =>
+                            match found
+                                Some(v) =>
+                                    if v == "still-here"
+                                        report = report + bit(6)
+                                None    =>
+                                    report = report + 0
+                Err(_) =>
+                    report = report + 0
+            let _ = rdclient.close(c)
+            report
+
+@test
+fn test_a_command_error_is_a_fault_and_the_connection_survives_it() [io, net, time, ipc]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(a_refused_command_over, port)
+            test.assert(worker != 0)
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    // A deadline on this side too, so a client that
+                    // reconnected or stopped talking is a failed
+                    // assertion rather than a suite that hangs.
+                    let _ = net.set_recv_timeout(peer, 5000)
+
+                    test.case("the handshake asks for RESP3 by name")
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, hello_reply()))
+
+                    test.case("the refused command arrives as itself")
+                    test.assert_eq(tag_of(read_command(peer)), "FOO")
+                    // THE REPLY THE PIN IS ABOUT: an ordinary error on
+                    // a socket that is doing exactly what it should.
+                    test.assert(say(peer, "-ERR unknown command 'FOO'\r\n"))
+
+                    test.case("and the NEXT command arrives on the same connection")
+                    test.assert_eq(tag_of(read_command(peer)), "PING+still-here")
+                    test.assert(say(peer, "$10\r\nstill-here\r\n"))
+
+                    test.case("the client saw a fault, not a broken socket, and carried on")
+                    test.assert(all_set(cell.join(worker),
+                                        [bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6)]))
+            net.close(server)
+
+// ── SELECT, and the commands that follow it ──────────────────────────
+
+// Connect to database 3 and send two commands.
+fn two_commands_after_select_over(port: Int) -> Int [io, net, time, ipc]
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 3, 5000),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            var report = bit(0)
+            match rdclient.call(c, rdcmd.ping("one"))
+                Ok(_)  =>
+                    report = report + bit(1)
+                Err(_) =>
+                    report = report + 0
+            match rdclient.call(c, rdcmd.ping("two"))
+                Ok(_)  =>
+                    report = report + bit(2)
+                Err(_) =>
+                    report = report + 0
+            let _ = rdclient.close(c)
+            report
+
+@test
+fn test_select_goes_out_once_and_the_commands_that_follow_ride_the_same_socket() [io, net, time, ipc]
+    // `SELECT` is state the protocol does not show: it changes the
+    // database for every later command ON THAT SOCKET, so a client
+    // that reconnected between two commands would have sent the second
+    // one to database 0 without saying anything.  What is assertable
+    // here is the client's half — the `SELECT` goes out once, at
+    // connect, before anything that depends on it, and the commands
+    // that follow are on the same connection because this test never
+    // accepts a second one.
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(two_commands_after_select_over, port)
+            test.assert(worker != 0)
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+
+                    test.case("the handshake first")
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, hello_reply()))
+
+                    test.case("then the database, once, before anything that depends on it")
+                    test.assert_eq(tag_of(read_command(peer)), "SELECT+3")
+                    test.assert(say(peer, "+OK\r\n"))
+
+                    test.case("and the two commands, in order, on this connection")
+                    test.assert_eq(tag_of(read_command(peer)), "PING+one")
+                    test.assert(say(peer, "+PONG\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "PING+two")
+                    test.assert(say(peer, "+PONG\r\n"))
+
+                    test.case("and nothing else went out — no second SELECT, no second HELLO")
+                    test.assert_eq(tag_of(read_command(peer)), "NONE")
+
+                    test.assert(all_set(cell.join(worker), [bit(0), bit(1), bit(2)]))
+            net.close(server)
+
+@test
+fn test_options_for_names_a_server_the_defaults_cannot() [io]
+    // The default options point at 127.0.0.1:6379.  `options_for` is
+    // the one call that names a server; the fields it does not take
+    // stay where the defaults put them.
+    test.case("the default is a local server on the default port")
+    test.assert_eq(rdclient.default_options().port, 6379)
+    test.assert_eq(rdclient.default_options().database, 0)
+
+    test.case("and options_for can say where, as whom, and for how long")
+    let o = rdclient.options_for("127.0.0.1", 6380, "u", "p", 4, 2500)
+    test.assert_eq(o.host, "127.0.0.1")
+    test.assert_eq(o.port, 6380)
+    test.assert_eq(o.user, "u")
+    test.assert_eq(o.password, "p")
+    test.assert_eq(o.database, 4)
+    test.assert_eq(o.read_timeout_ms, 2500)
+
+    test.case("while the four fields it does not name stay where the defaults put them")
+    let d = rdclient.default_options()
+    test.assert_eq(o.want_resp3, d.want_resp3)
+    test.assert_eq(o.max_frame_bytes, d.max_frame_bytes)
+    test.assert_eq(o.connect_timeout_ms, d.connect_timeout_ms)
+    test.assert_eq(o.client_name, d.client_name)
+
+// ── MULTI/EXEC ───────────────────────────────────────────────────────
+
+// The parts of an outcome, read through accessors rather than by
+// moving the value — it is inspected several times.
+fn outcome_kind(o: rdtx.RdExecOutcome) -> Str
+    match o
+        RdExecuted(_)        => "executed"
+        RdWatchBroken        => "watch-broken"
+        RdQueueAborted(_, _) => "queue-aborted"
+
+fn reply_count(o: rdtx.RdExecOutcome) -> Int
+    match o
+        RdExecuted(rs) => list.len(rs)
+        _              => 0
+
+fn frame_at(o: rdtx.RdExecOutcome, i: Int) -> rdresp.RdFrame
+    match o
+        RdExecuted(rs) => list.get(rs, i, rdresp.RdNull)
+        _              => rdresp.RdNull
+
+fn aborted_at(o: rdtx.RdExecOutcome) -> Int
+    match o
+        RdQueueAborted(at, _) => at
+        _                     => 0 - 1
+
+fn aborted_code(o: rdtx.RdExecOutcome) -> Str
+    match o
+        RdQueueAborted(_, f) =>
+            match f
+                RdServerError(code, _) => code
+                _                      => ""
+        _                    => ""
+
+// One connection, four transactions: one that ran and had a command
+// fail inside it, one whose queue the server refused, one whose watch
+// was broken, and one thrown away before it ran.
+fn transactions_over(port: Int) -> Int [io, net, time, ipc]
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 5000),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            var report = bit(0)
+            match rdtx.watch(rdtx.transaction(c), [bytes.from_str("k")])
+                Err(_) =>
+                    report = report + 0
+                Ok(t2) =>
+                    if list.len(rdtx.watching(t2)) == 1
+                        report = report + bit(1)
+                    match rdtx.unwatch(t2)
+                        Err(_) =>
+                            report = report + 0
+                        Ok(t3) =>
+                            if list.len(rdtx.watching(t3)) == 0
+                                report = report + bit(2)
+                            match rdtx.multi(t3)
+                                Err(_) =>
+                                    report = report + 0
+                                Ok(t4) =>
+                                    match rdtx.queue(t4, rdcmd.command_text(["GET"], [], ""))
+                                        Err(_) =>
+                                            report = report + 0
+                                        Ok(t5) =>
+                                            if not rdtx.will_abort(t5)
+                                                report = report + bit(3)
+                                            match rdtx.exec(t5)
+                                                Err(_) =>
+                                                    report = report + 0
+                                                Ok(e)  =>
+                                                    if outcome_kind(e.outcome) == "executed"
+                                                        report = report + bit(4)
+                                                    if reply_count(e.outcome) == 2
+                                                        report = report + bit(5)
+                                                    let bad = rdtx.failed_positions(e.outcome)
+                                                    if list.len(bad) == 1
+                                                        report = report + bit(6)
+                                                    if list.get(bad, 0, 0 - 1) == 1
+                                                        report = report + bit(7)
+                                                    if rdtx.reply_failed(frame_at(e.outcome, 1))
+                                                        report = report + bit(8)
+                                                    if not rdtx.reply_failed(frame_at(e.outcome, 0))
+                                                        report = report + bit(9)
+                                                    match refused_block(e.conn)
+                                                        None       =>
+                                                            report = report + 0
+                                                        Some(bits) =>
+                                                            report = report + bits
+            report
+
+// The second and third transactions, on the connection the first one
+// left behind.  `None` when a step could not answer at all.
+fn refused_block(c: rdclient.RdConn) -> ?Int [net, time]
+    match rdtx.multi(rdtx.transaction(c))
+        Err(_) => None
+        Ok(t)  =>
+            match rdtx.queue(t, rdcmd.command_text(["NOPE"], [], ""))
+                Err(_) => None
+                Ok(t2) =>
+                    var report = 0
+                    if rdtx.will_abort(t2)
+                        report = report + bit(10)
+                    match rdtx.exec(t2)
+                        Err(_) => None
+                        Ok(e)  =>
+                            if outcome_kind(e.outcome) == "queue-aborted"
+                                report = report + bit(11)
+                            if aborted_at(e.outcome) == 0
+                                report = report + bit(12)
+                            if aborted_code(e.outcome) == "EXECABORT"
+                                report = report + bit(13)
+                            match broken_watch(e.conn)
+                                None       => None
+                                Some(more) => Some(report + more)
+
+// The third transaction: a watch broken under it, so `EXEC` answers a
+// null and nothing ran.
+fn broken_watch(c: rdclient.RdConn) -> ?Int [net, time]
+    match rdtx.multi(rdtx.transaction(c))
+        Err(_) => None
+        Ok(t)  =>
+            match rdtx.queue(t, rdcmd.command_text(["GET"], [], ""))
+                Err(_) => None
+                Ok(t2) =>
+                    match rdtx.exec(t2)
+                        Err(_) => None
+                        Ok(e)  =>
+                            var report = 0
+                            if outcome_kind(e.outcome) == "watch-broken"
+                                report = report + bit(14)
+                            match discarded(e.conn)
+                                None       => None
+                                Some(more) => Some(report + more)
+
+// The fourth transaction: `DISCARD`, and a connection that still works
+// afterwards.
+fn discarded(c: rdclient.RdConn) -> ?Int [net, time]
+    match rdtx.multi(rdtx.transaction(c))
+        Err(_) => None
+        Ok(t)  =>
+            match rdtx.queue(t, rdcmd.command_text(["GET"], [], ""))
+                Err(_) => None
+                Ok(t2) =>
+                    match rdtx.discard(t2)
+                        Err(_)   => None
+                        Ok(back) =>
+                            var report = bit(15)
+                            match rdclient.call(back, rdcmd.ping("after-discard"))
+                                Ok(r)  =>
+                                    if rdresp.type_name(r.reply) == "simple string"
+                                        report = report + bit(16)
+                                Err(_) =>
+                                    report = report + 0
+                            let _ = rdclient.close(back)
+                            Some(report)
+
+@test
+fn test_a_transaction_reads_every_queued_reply_and_has_three_outcomes() [io, net, time, ipc]
+    // `MULTI` changes what the NEXT replies mean, which the protocol
+    // never says out loud: `QUEUED` instead of a result, then one
+    // array.  And `EXEC` has three answers that are three different
+    // things — a block that ran (a failure inside it is one element
+    // and not a rollback), a watch that broke (a null, and NOT an
+    // error), and a queue the server refused (an error naming which
+    // command was wrong).
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(transactions_over, port)
+            test.assert(worker != 0)
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+
+                    test.case("the handshake, then a watch and an unwatch before any block")
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, hello_reply()))
+                    test.assert_eq(tag_of(read_command(peer)), "WATCH+k")
+                    test.assert(say(peer, "+OK\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "UNWATCH")
+                    test.assert(say(peer, "+OK\r\n"))
+
+                    test.case("the block: MULTI, one queued command, one EXEC")
+                    test.assert_eq(tag_of(read_command(peer)), "MULTI")
+                    test.assert(say(peer, "+OK\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "GET")
+                    test.assert(say(peer, "+QUEUED\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "EXEC")
+                    // Two replies, and the SECOND one failed: a
+                    // transaction that ran has no rollback, so a
+                    // failure is one element of the array.
+                    test.assert(say(peer,
+                        "*2\r\n:1\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"))
+
+                    test.case("a block whose command could not be queued at all")
+                    test.assert_eq(tag_of(read_command(peer)), "MULTI")
+                    test.assert(say(peer, "+OK\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "NOPE")
+                    test.assert(say(peer, "-ERR unknown command 'NOPE'\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "EXEC")
+                    test.assert(say(peer, "-EXECABORT Transaction discarded because of previous errors.\r\n"))
+
+                    test.case("a block whose watch was broken under it")
+                    test.assert_eq(tag_of(read_command(peer)), "MULTI")
+                    test.assert(say(peer, "+OK\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "GET")
+                    test.assert(say(peer, "+QUEUED\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "EXEC")
+                    // The null ARRAY spelling, which is what a Redis
+                    // server answers here.
+                    test.assert(say(peer, "*-1\r\n"))
+
+                    test.case("and a block thrown away instead of run")
+                    test.assert_eq(tag_of(read_command(peer)), "MULTI")
+                    test.assert(say(peer, "+OK\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "GET")
+                    test.assert(say(peer, "+QUEUED\r\n"))
+                    test.assert_eq(tag_of(read_command(peer)), "DISCARD")
+                    test.assert(say(peer, "+OK\r\n"))
+
+                    test.case("the connection is still good afterwards")
+                    test.assert_eq(tag_of(read_command(peer)), "PING+after-discard")
+                    test.assert(say(peer, "+PONG\r\n"))
+
+                    test.case("and every step of the client's half agreed")
+                    test.assert(all_set(cell.join(worker),
+                                        [bit(0), bit(1), bit(2), bit(3), bit(4), bit(5),
+                                         bit(6), bit(7), bit(8), bit(9), bit(10), bit(11),
+                                         bit(12), bit(13), bit(14), bit(15), bit(16)]))
+            net.close(server)
+
+// ── pipelining ───────────────────────────────────────────────────────
+
+fn a_pipeline_over(port: Int) -> Int [io, net, time, ipc]
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 5000),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            var report = bit(0)
+            match rdclient.pipeline(c, [rdcmd.ping("a"),
+                                        rdcmd.command_text(["FOO"], [], ""),
+                                        rdcmd.ping("b")])
+                Err(_) =>
+                    report = report + 0
+                Ok(r)  =>
+                    if list.len(r.replies) == 3
+                        report = report + bit(1)
+                    match rdresp.as_text(list.get(r.replies, 0, rdresp.RdNull))
+                        Err(_)    =>
+                            report = report + 0
+                        Ok(found) =>
+                            match found
+                                Some(v) =>
+                                    if v == "a"
+                                        report = report + bit(2)
+                                None    =>
+                                    report = report + 0
+                    // A failed command is an error FRAME in its own
+                    // slot — not the end of the batch, because Redis
+                    // has run every one of them already.
+                    if rdresp.is_error(list.get(r.replies, 1, rdresp.RdNull))
+                        report = report + bit(3)
+                    match rdresp.as_text(list.get(r.replies, 2, rdresp.RdNull))
+                        Err(_)    =>
+                            report = report + 0
+                        Ok(found) =>
+                            match found
+                                Some(v) =>
+                                    if v == "b"
+                                        report = report + bit(4)
+                                None    =>
+                                    report = report + 0
+                    let _ = rdclient.close(r.conn)
+            report
+
+@test
+fn test_a_pipeline_answers_every_command_in_its_own_slot() [io, net, time, ipc]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(a_pipeline_over, port)
+            test.assert(worker != 0)
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, hello_reply()))
+
+                    test.case("all three commands arrive before any of them is answered")
+                    test.assert_eq(tag_of(read_command(peer)), "PING+a")
+                    test.assert_eq(tag_of(read_command(peer)), "FOO")
+                    test.assert_eq(tag_of(read_command(peer)), "PING+b")
+
+                    test.case("and each is answered in its own slot, the failed one included")
+                    test.assert(say(peer, "$1\r\na\r\n"))
+                    test.assert(say(peer, "-ERR unknown command 'FOO'\r\n"))
+                    test.assert(say(peer, "$1\r\nb\r\n"))
+
+                    test.assert(all_set(cell.join(worker),
+                                        [bit(0), bit(1), bit(2), bit(3), bit(4)]))
+            net.close(server)
+
+// ── the deadline arithmetic ──────────────────────────────────────────
+
+// The observations that pin the arithmetic, on two connections:
+//
+//   * a socket deadline SHORTER than the command's wait (1000 against
+//     2000) must not end the command, or every `BLPOP` outlives its
+//     client;
+//   * a socket deadline LONGER than the command's wait (5000 against
+//     300) must not collapse to the command's, or the socket's
+//     deadline silently becomes the command's;
+//   * and the deadline goes back afterwards, or the next ordinary call
+//     inherits the longest wait the connection ever asked for.  That
+//     one is measured rather than assumed, because a restore that did
+//     not happen is otherwise invisible.
+fn a_blocking_command_over(port: Int) -> Int [io, net, time, ipc]
+    var report = 0
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 1000),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            report = report + bit(0)
+            match rdclient.blocking_call(c, rdcmd.ping(""), 2000)
+                Ok(_)  =>
+                    report = report + bit(1)
+                Err(_) =>
+                    report = report + 0
+            // The socket's own 1000ms, and not the 3000 the blocking
+            // call allowed itself.
+            let started = time.ticks()
+            match rdclient.call(c, rdcmd.ping(""))
+                Ok(_)  =>
+                    report = report + 0
+                Err(f) =>
+                    report = report + bit(2)
+                    if rderror.is_retryable(f)
+                        report = report + bit(3)
+                    if time.since(started) < 2000
+                        report = report + bit(4)
+            let _ = rdclient.close(c)
+            match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 5000),
+                                   rdclient.plain_transport())
+                Err(_) =>
+                    report = report + 0
+                Ok(c2) =>
+                    report = report + bit(5)
+                    match rdclient.blocking_call(c2, rdcmd.ping(""), 300)
+                        Ok(_)  =>
+                            report = report + bit(6)
+                        Err(_) =>
+                            report = report + 0
+                    let _ = rdclient.close(c2)
+    report
+
+@test
+fn test_a_blocking_command_outlives_the_sockets_own_deadline() [io, net, time, ipc]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(a_blocking_command_over, port)
+            test.assert(worker != 0)
+
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, hello_reply()))
+
+                    test.case("the command waits 2000ms while the socket's deadline is 1000")
+                    test.assert_eq(tag_of(read_command(peer)), "PING")
+                    time.sleep(1.5)
+                    test.assert(say(peer, "+PONG\r\n"))
+
+                    test.case("the next call on that connection gets the socket's 1000ms back")
+                    test.assert_eq(tag_of(read_command(peer)), "PING")
+                    // No reply, on purpose: the client has to give up
+                    // on its own, at the socket's deadline rather than
+                    // at the blocking call's.
+
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, hello_reply()))
+
+                    test.case("and a command whose own wait is SHORTER than the socket's survives it")
+                    test.assert_eq(tag_of(read_command(peer)), "PING")
+                    time.sleep(0.8)
+                    test.assert(say(peer, "+PONG\r\n"))
+
+                    test.case("every deadline behaved")
+                    test.assert(all_set(cell.join(worker),
+                                        [bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6)]))
+            net.close(server)
+
+// ── a subscription ───────────────────────────────────────────────────
+
+// The client half of a pub/sub exchange, and the two things a pump has
+// to get right: a push is a message, and a deadline is not an error.
+fn a_subscriber_over(port: Int) -> Int [io, net, time, ipc]
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 5000),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            var report = bit(0)
+            // RESP3 is where a push is a push and the connection stays
+            // usable for everything else — see `requires_second_connection`.
+            if not rdpubsub.requires_second_connection(c)
+                report = report + bit(1)
+            match rdpubsub.subscribe(rdpubsub.subscription(c), ["news"])
+                Err(_) =>
+                    report = report + 0
+                Ok(s)  =>
+                    if list.len(s.channels) == 1 and list.get(s.channels, 0, "") == "news"
+                        report = report + bit(2)
+                    if s.server_count == 1
+                        report = report + bit(3)
+                    match rdpubsub.pump(s, 2000)
+                        Err(_) =>
+                            report = report + 0
+                        Ok(p)  =>
+                            match p.message
+                                Some(m) =>
+                                    report = report + bit(4)
+                                    // A confirmation is NOT a message:
+                                    // the two arrive as the same kind
+                                    // of frame.
+                                    if rdpubsub.is_message(m)
+                                        report = report + bit(5)
+                                    match m
+                                        RdChannelMessage(ch, payload) =>
+                                            if ch == "news" and bytes.len(payload) == 5
+                                                report = report + bit(6)
+                                        _                             =>
+                                            report = report + 0
+                                    let taken = rdpubsub.drain(p.subscription)
+                                    if list.len(taken.messages) == 1
+                                        report = report + bit(7)
+                                    // A quiet socket answers the
+                                    // deadline and not an error.
+                                    match rdpubsub.pump(taken.subscription, 100)
+                                        Err(_) =>
+                                            report = report + 0
+                                        Ok(q)  =>
+                                            match q.message
+                                                None    =>
+                                                    report = report + bit(8)
+                                                Some(_) =>
+                                                    report = report + 0
+                                            match rdpubsub.unsubscribe(q.subscription, ["news"])
+                                                Err(_) =>
+                                                    report = report + 0
+                                                Ok(s2) =>
+                                                    if list.is_empty(s2.channels)
+                                                        report = report + bit(9)
+                                                    if s2.server_count == 0
+                                                        report = report + bit(10)
+                                                    let _ = rdclient.close(s2.conn)
+                                None    =>
+                                    report = report + 0
+            report
+
+@test
+fn test_a_push_is_a_message_and_a_deadline_is_not_an_error() [io, net, time, ipc]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(a_subscriber_over, port)
+            test.assert(worker != 0)
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, hello_reply()))
+
+                    test.case("the subscribe is confirmed by a push, not by a simple string")
+                    test.assert_eq(tag_of(read_command(peer)), "SUBSCRIBE+news")
+                    test.assert(say(peer, push3("subscribe", "news", ":1")))
+
+                    test.case("a message arrives as a push too, and unasked for")
+                    test.assert(say(peer, push3("message", "news", "$5\r\nhello")))
+
+                    test.case("then the socket goes quiet: a deadline for the pump, and not an error")
+                    // Nothing is written here on purpose.  The client
+                    // pumps with a 100ms deadline and has to answer
+                    // "nothing yet" rather than a fault.
+
+                    test.case("and the unsubscribe is confirmed with the count at zero")
+                    test.assert_eq(tag_of(read_command(peer)), "UNSUBSCRIBE+news")
+                    test.assert(say(peer, push3("unsubscribe", "news", ":0")))
+
+                    test.case("every step of the client's half agreed")
+                    test.assert(all_set(cell.join(worker),
+                                        [bit(0), bit(1), bit(2), bit(3), bit(4), bit(5),
+                                         bit(6), bit(7), bit(8), bit(9), bit(10)]))
+            net.close(server)
+
+// ── a server that does not speak RESP3 ───────────────────────────────
+
+fn a_resp2_server_over(port: Int) -> Int [io, net, time, ipc]
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 5000),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            var report = bit(0)
+            if rdclient.protocol_of(c) == rdresp.RdResp2
+                report = report + bit(1)
+            // THE QUESTION A CALLER HAS TO ASK BEFORE SUBSCRIBING: a
+            // RESP2 connection has no other way to deliver a push, so
+            // the subscription owns the connection.
+            if rdpubsub.requires_second_connection(c)
+                report = report + bit(2)
+            // An error at the handshake is the discovery of the older
+            // server and not a dead socket: the command that follows
+            // proves it.
+            match rdclient.call(c, rdcmd.ping(""))
+                Ok(_)  =>
+                    report = report + bit(3)
+                Err(_) =>
+                    report = report + 0
+            let _ = rdclient.close(c)
+            report
+
+@test
+fn test_a_server_too_old_for_hello_is_a_resp2_server_and_not_a_failure() [io, net, time, ipc]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(a_resp2_server_over, port)
+            test.assert(worker != 0)
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+
+                    test.case("the handshake that fails is how the protocol is discovered")
+                    test.assert_eq(tag_of(read_command(peer)), "HELLO+3")
+                    test.assert(say(peer, "-ERR unknown command 'HELLO'\r\n"))
+
+                    test.case("and the connection is usable straight afterwards")
+                    test.assert_eq(tag_of(read_command(peer)), "PING")
+                    test.assert(say(peer, "+PONG\r\n"))
+
+                    test.case("the client settled on RESP2 and said a second connection is needed")
+                    test.assert(all_set(cell.join(worker),
+                                        [bit(0), bit(1), bit(2), bit(3)]))
+            net.close(server)

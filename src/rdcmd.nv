@@ -1,8 +1,6 @@
 // rdcmd.nv — a command is a list of byte strings, and building one
 // performs nothing.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // EVERY REDIS COMMAND IS AN ARRAY OF BULK STRINGS AND NOTHING ELSE.
 // `SET k v EX 30` is five byte strings; so is `EVAL <script> 1 k a`.
 // There is no escaping, no quoting and no injection: an argument
@@ -54,6 +52,152 @@ pub struct RdCommand
     // when the command's reply depends on its arguments.
     expect: Str
 
+// ── building blocks ──────────────────────────────────────────────────
+
+// The arguments so far with one more on the end.
+//
+// The destination is `var` because the copy is the point: an argument
+// that came in as a parameter or a loop binder is not handed on — a
+// caller's buffer stays the caller's.
+fn push_bytes(var xs: [Bytes], b: Bytes) -> [Bytes]
+    xs = list.push(xs, bytes.clone(b))
+    xs
+
+fn push_word(var xs: [Bytes], w: Str) -> [Bytes]
+    xs = list.push(xs, bytes.from_str(w))
+    xs
+
+fn push_int(var xs: [Bytes], n: Int) -> [Bytes]
+    xs = list.push(xs, bytes.from_str(str.from_int(n)))
+    xs
+
+fn push_float(var xs: [Bytes], v: Float) -> [Bytes]
+    xs = list.push(xs, bytes.from_str(str.from_float(v)))
+    xs
+
+// Every element of `more`, on the end of `xs`.
+fn push_all(var xs: [Bytes], more: [Bytes]) -> [Bytes]
+    list.append(xs,
+        list.map(list.range(0, list.len(more)), i => bytes.clone(list.get(more, i, bytes.zeros(0)))))
+    xs
+
+// The text arguments of a command as bytes, in order.
+fn parts_of(args: [Str]) -> [Bytes]
+    list.map(args, a => bytes.from_str(a))
+
+// The positions `1..=n`, which is where the keys of a multi-key
+// command sit: everything after the name.
+fn tail_positions(n: Int) -> [Int]
+    var out: [Int] = []
+    var i = 1
+    while i <= n
+        out = list.push(out, i)
+        i += 1
+    out
+
+// A command from its name and the arguments after it.
+fn assemble(name: Str, tail: [Bytes], positions: [Int], expect: Str) -> RdCommand
+    var args: [Bytes] = [bytes.from_str(name)]
+    args = push_all(var args, tail)
+    RdCommand { args: args, key_positions: positions, expect: expect }
+
+// The name, one key, and nothing else.  The shape most commands have.
+fn one_key(name: Str, key: Bytes, expect: Str) -> RdCommand
+    assemble(name, [bytes.clone(key)], [1], expect)
+
+// The name, then every key, then nothing else.
+fn many_keys(name: Str, keys: [Bytes], expect: Str) -> RdCommand
+    var tail: [Bytes] = []
+    tail = push_all(var tail, keys)
+    assemble(name, tail, tail_positions(list.len(keys)), expect)
+
+// The words an expiry adds to `SET`, and — with `for_getex` — to
+// `GETEX`, whose spelling of "no expiry" is `PERSIST` and which has no
+// `KEEPTTL`: leaving the expiry alone there is the absence of an
+// option, not an option.
+fn expiry_words(expiry: RdExpiry, for_getex: Bool) -> [Bytes]
+    let code = expiry_code(expiry)
+    var out: [Bytes] = []
+    if code == "NONE"
+        if for_getex
+            out = push_word(var out, "PERSIST")
+    elif code == "KEEPTTL"
+        if not for_getex
+            out = push_word(var out, "KEEPTTL")
+    else
+        out = push_word(var out, code)
+        out = push_int(var out, expiry_amount(expiry))
+    out
+
+fn expiry_code(expiry: RdExpiry) -> Str
+    match expiry
+        RdNoExpiry          => "NONE"
+        RdSeconds(_)        => "EX"
+        RdMilliseconds(_)   => "PX"
+        RdAtSeconds(_)      => "EXAT"
+        RdAtMilliseconds(_) => "PXAT"
+        RdKeepTtl           => "KEEPTTL"
+
+fn expiry_amount(expiry: RdExpiry) -> Int
+    match expiry
+        RdSeconds(n)        => n
+        RdMilliseconds(n)   => n
+        RdAtSeconds(n)      => n
+        RdAtMilliseconds(n) => n
+        // cov: skip — unreachable: only the four variants above carry an amount, and the two that do not are spelled without one
+        _                   => 0
+
+fn mode_word(mode: RdSetMode) -> Str
+    match mode
+        RdSetAlways    => ""
+        RdSetIfAbsent  => "NX"
+        RdSetIfPresent => "XX"
+
+fn end_name(base: Str, end: RdEnd) -> Str
+    if end == RdLeft
+        "L${base}"
+    else
+        "R${base}"
+
+// `BLPOP`/`BRPOP`, where the `B` goes BEFORE the end letter and not
+// after it: the name is not `end_name` with a `B` on the front.
+fn blocking_name(end: RdEnd) -> Str
+    if end == RdLeft
+        "BLPOP"
+    else
+        "BRPOP"
+
+// The positions of the keys in a `k v k v …` tail: 1, 3, 5, …
+fn every_second(first_len: Int, second_len: Int) -> [Int]
+    let n = math.min(second_len, first_len)
+    var out: [Int] = []
+    var i = 0
+    while i < n
+        out = list.push(out, 1 + i * 2)
+        i += 1
+    out
+
+// `XGROUP CREATE`'s tail: the subcommand, the key, the group, the id,
+// and `MKSTREAM` when the stream should be made if it is not there.
+fn group_tail(key: Bytes, group: Str, id: Str, mkstream: Bool) -> [Bytes]
+    var tail: [Bytes] = [bytes.from_str("CREATE"), bytes.clone(key), bytes.from_str(group), bytes.from_str(id)]
+    if mkstream
+        tail = push_word(var tail, "MKSTREAM")
+    tail
+
+// `field value` pairs, zipped to the shorter of the two lists: Redis
+// refuses an odd count, and half a pair is not a command.
+fn pair_tail(var tail: [Bytes], first: [Bytes], second: [Bytes]) -> [Bytes]
+    var i = 0
+    let n = list.len(first)
+    let m = list.len(second)
+    let count = math.min(m, n)
+    while i < count
+        tail = push_bytes(tail, list.get(first, i, bytes.zeros(0)))
+        tail = push_bytes(tail, list.get(second, i, bytes.zeros(0)))
+        i += 1
+    tail
+
 // Build a command from raw arguments.
 //
 // THE ESCAPE HATCH, and it is first-class — see the module comment.
@@ -70,7 +214,7 @@ pub struct RdCommand
 //     println("${list.len(c.args)}")
 // ```
 pub fn command(args: [Bytes], key_positions: [Int], expect: Str) -> RdCommand
-    todo("redis-nv.rdcmd.command")
+    RdCommand { args: args, key_positions: key_positions, expect: expect }
 
 // Build a command from text arguments.
 //
@@ -78,7 +222,19 @@ pub fn command(args: [Bytes], key_positions: [Int], expect: Str) -> RdCommand
 // binary.  It does NOT quote or escape anything, because there is
 // nothing to escape — see the module comment.
 pub fn command_text(args: [Str], key_positions: [Int], expect: Str) -> RdCommand
-    todo("redis-nv.rdcmd.command_text")
+    command(parts_of(args), key_positions, expect)
+
+// ── the wire ─────────────────────────────────────────────────────────
+
+fn wire_bulk(var v: Bytes) -> Bytes
+    bytes.concat([bytes.from_str("$"),
+        bytes.from_str(str.from_int(bytes.len(v))),
+        bytes.from_str("\r\n"),
+        v,
+        bytes.from_str("\r\n")])
+
+fn wire_array(n: Int) -> Bytes
+    bytes.from_str("*${n}\r\n")
 
 // Encode a command as the bytes that go on the wire: an array of bulk
 // strings, which is the only inline form a Redis server accepts from
@@ -94,7 +250,20 @@ pub fn command_text(args: [Str], key_positions: [Int], expect: Str) -> RdCommand
 //         Err(_) => println("not a command")
 // ```
 pub fn encode(c: RdCommand) -> Result<Bytes, rderror.RdFault>
-    todo("redis-nv.rdcmd.encode")
+    if list.len(c.args) == 0
+        return Err(rderror.RdBadCommand(detail: "a command needs a name"))
+    // A key position the command does not have is a shape Redis cannot
+    // parse, and answering it here is what keeps `keys_of` — and the
+    // cluster routing that calls it — from reading off the end.
+    var i = 0
+    while i < list.len(c.key_positions)
+        let p = list.get(c.key_positions, i, -1)
+        if p < 1 or p >= list.len(c.args)
+            return Err(rderror.RdBadCommand(detail: "a key position is not an argument this command has"))
+        i += 1
+    var parts: [Bytes] = [wire_array(list.len(c.args))]
+    list.append(parts, list.map(c.args, a => wire_bulk(bytes.clone(a))))
+    Ok(bytes.concat(parts))
 
 // Encode several commands into one buffer.
 //
@@ -102,7 +271,13 @@ pub fn encode(c: RdCommand) -> Result<Bytes, rderror.RdFault>
 // read, which turns N round trips into one.  The single largest
 // performance decision a Redis client makes.
 pub fn encode_pipeline(cs: [RdCommand]) -> Result<Bytes, rderror.RdFault>
-    todo("redis-nv.rdcmd.encode_pipeline")
+    var parts: [Bytes] = []
+    var i = 0
+    while i < list.len(cs)
+        var one = encode(list.get(cs, i, command([], [], "")))!
+        parts = list.push(parts, one)
+        i += 1
+    Ok(bytes.concat(parts))
 
 // The keys a command touches, by value.
 //
@@ -116,12 +291,18 @@ pub fn encode_pipeline(cs: [RdCommand]) -> Result<Bytes, rderror.RdFault>
 //     println("${list.len(rdcmd.keys_of(rdcmd.command_text(["GET", "k"], [1], "")))}")
 // ```
 pub fn keys_of(c: RdCommand) -> [Bytes]
-    todo("redis-nv.rdcmd.keys_of")
+    var out: [Bytes] = []
+    for p in c.key_positions
+        if p >= 0 and p < list.len(c.args)
+            out = list.push(out, bytes.clone(list.get(c.args, p, bytes.zeros(0))))
+    out
 
 // The command's name, uppercased, for a log line and for an error
 // message.
 pub fn name_of(c: RdCommand) -> Str
-    todo("redis-nv.rdcmd.name_of")
+    if list.len(c.args) == 0
+        return ""
+    str.upper(bytes.to_str(list.get(c.args, 0, bytes.zeros(0))))
 
 // ── connection and server ────────────────────────────────────────────
 
@@ -133,7 +314,15 @@ pub fn name_of(c: RdCommand) -> Str
 // discovery that this is a RESP2 server.  `rdclient.connect` treats
 // it that way.
 pub fn hello(version: Int, user: Str, password: Str, client_name: Str) -> RdCommand
-    todo("redis-nv.rdcmd.hello")
+    var tail: [Bytes] = [bytes.from_str(str.from_int(version))]
+    if not str.is_empty(user) or not str.is_empty(password)
+        tail = push_word(var tail, "AUTH")
+        tail = push_word(var tail, user)
+        tail = push_word(var tail, password)
+    if not str.is_empty(client_name)
+        tail = push_word(var tail, "SETNAME")
+        tail = push_word(var tail, client_name)
+    assemble("HELLO", tail, [], "map")
 
 // `AUTH` — with a user for Redis 6 and later, or with the password
 // alone for the older single-password form.
@@ -142,11 +331,17 @@ pub fn hello(version: Int, user: Str, password: Str, client_name: Str) -> RdComm
 // here because it is the kind of thing a reader should not have to
 // infer.
 pub fn auth(user: Str, password: Str) -> RdCommand
-    todo("redis-nv.rdcmd.auth")
+    if str.is_empty(user)
+        assemble("AUTH", [bytes.from_str(password)], [], "simple string")
+    else
+        assemble("AUTH", [bytes.from_str(user), bytes.from_str(password)], [], "simple string")
 
 // `PING`, optionally with a message that comes back.
 pub fn ping(message: Str) -> RdCommand
-    todo("redis-nv.rdcmd.ping")
+    if str.is_empty(message)
+        assemble("PING", [], [], "simple string")
+    else
+        assemble("PING", [bytes.from_str(message)], [], "bulk string")
 
 // `SELECT <db>` — the numbered database.
 //
@@ -155,11 +350,14 @@ pub fn ping(message: Str) -> RdCommand
 // surprise, which is the right outcome and is worth knowing before
 // writing the call.
 pub fn select_db(index: Int) -> RdCommand
-    todo("redis-nv.rdcmd.select_db")
+    assemble("SELECT", [bytes.from_str(str.from_int(index))], [], "simple string")
 
 // `INFO`, for one section or all of them.
 pub fn info(section: Str) -> RdCommand
-    todo("redis-nv.rdcmd.info")
+    if str.is_empty(section)
+        assemble("INFO", [], [], "bulk string")
+    else
+        assemble("INFO", [bytes.from_str(section)], [], "bulk string")
 
 // ── strings ──────────────────────────────────────────────────────────
 
@@ -173,7 +371,7 @@ pub fn info(section: Str) -> RdCommand
 //     println(rdcmd.name_of(rdcmd.get(bytes.from_str("k"))))
 // ```
 pub fn get(key: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.get")
+    one_key("GET", key, "bulk string")
 
 // How long a key should live.
 //
@@ -218,67 +416,106 @@ pub enum RdSetMode
 //     println(rdcmd.name_of(c))
 // ```
 pub fn set(key: Bytes, value: Bytes, expiry: RdExpiry, mode: RdSetMode, get_old: Bool) -> RdCommand
-    todo("redis-nv.rdcmd.set")
+    var tail: [Bytes] = [bytes.clone(key), bytes.clone(value)]
+    let word = mode_word(mode)
+    if not str.is_empty(word)
+        tail = push_word(var tail, word)
+    if get_old
+        tail = push_word(var tail, "GET")
+    tail = push_all(var tail, expiry_words(expiry, false))
+    assemble("SET", tail, [1], (if get_old then "bulk string" else "simple string"))
 
 // `GETDEL` — read and remove, atomically.
 pub fn getdel(key: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.getdel")
+    one_key("GETDEL", key, "bulk string")
 
 // `GETEX` — read and re-set the expiry, atomically.
 pub fn getex(key: Bytes, expiry: RdExpiry) -> RdCommand
-    todo("redis-nv.rdcmd.getex")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_all(var tail, expiry_words(expiry, true))
+    assemble("GETEX", tail, [1], "bulk string")
 
 // `DEL` — remove keys, answering how many existed.
 pub fn del(keys: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.del")
+    many_keys("DEL", keys, "integer")
 
 // `EXISTS` — how many of these keys exist.  A key named twice counts
 // twice, which is Redis's own rule and is not what a reader expects.
 pub fn exists(keys: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.exists")
+    many_keys("EXISTS", keys, "integer")
 
 // `INCRBY` — add to an integer value, answering the new one.  The
 // delta may be negative, which is why there is no `decrby` here.
 pub fn incrby(key: Bytes, delta: Int) -> RdCommand
-    todo("redis-nv.rdcmd.incrby")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_int(var tail, delta)
+    assemble("INCRBY", tail, [1], "integer")
 
 // `INCRBYFLOAT` — the floating-point sibling, which answers a bulk
 // string on BOTH protocols and not a double.  Redis's own decision.
 pub fn incrbyfloat(key: Bytes, delta: Float) -> RdCommand
-    todo("redis-nv.rdcmd.incrbyfloat")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_float(var tail, delta)
+    assemble("INCRBYFLOAT", tail, [1], "bulk string")
 
 // `MGET` — several values in one round trip.
 pub fn mget(keys: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.mget")
+    many_keys("MGET", keys, "array")
 
 // `MSET` — several values in one round trip, atomically.
 pub fn mset(keys: [Bytes], values: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.mset")
+    var tail: [Bytes] = []
+    tail = pair_tail(var tail, keys, values)
+    assemble("MSET", tail, every_second(list.len(keys), list.len(values)), "simple string")
 
 // `EXPIRE` / `PEXPIRE` / `EXPIREAT` / `PEXPIREAT`, by the expiry's
 // own shape.
+//
+// `RdNoExpiry` is `PERSIST`, which is the same idea spelled as a
+// command.  `RdKeepTtl` has no spelling at all — there is no `EXPIRE`
+// option that leaves the expiry alone — so it is sent as a `KEEPTTL`
+// the server refuses, which is visible and harmless where quietly
+// clearing or extending the key would not be.
 pub fn expire(key: Bytes, expiry: RdExpiry) -> RdCommand
-    todo("redis-nv.rdcmd.expire")
+    let code = expiry_code(expiry)
+    if code == "NONE"
+        return one_key("PERSIST", key, "integer")
+    let name = match code
+        "EX"   => "EXPIRE"
+        "PX"   => "PEXPIRE"
+        "EXAT" => "EXPIREAT"
+        "PXAT" => "PEXPIREAT"
+        _      => "EXPIRE"
+    var tail: [Bytes] = [bytes.clone(key)]
+    if code == "KEEPTTL"
+        tail = push_word(var tail, "KEEPTTL")
+    else
+        tail = push_int(var tail, expiry_amount(expiry))
+    assemble(name, tail, [1], "integer")
 
 // `TTL` in milliseconds (`PTTL`).  Answers -1 for a key with no
 // expiry and -2 for a key that is not there — two different negative
 // numbers that a caller has to tell apart.
 pub fn ttl_ms(key: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.ttl_ms")
+    one_key("PTTL", key, "integer")
 
 // ── hashes ───────────────────────────────────────────────────────────
 
 // `HGET`.
 pub fn hget(key: Bytes, field: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.hget")
+    assemble("HGET", [bytes.clone(key), bytes.clone(field)], [1], "bulk string")
 
 // `HSET`, with several field-value pairs.
 pub fn hset(key: Bytes, fields: [Bytes], values: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.hset")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = pair_tail(var tail, fields, values)
+    assemble("HSET", tail, [1], "integer")
 
 // `HDEL`.
 pub fn hdel(key: Bytes, fields: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.hdel")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_all(var tail, fields)
+    assemble("HDEL", tail, [1], "integer")
 
 // `HGETALL` — every field and value.
 //
@@ -286,11 +523,13 @@ pub fn hdel(key: Bytes, fields: [Bytes]) -> RdCommand
 // other place the protocols differ and a caller should not care —
 // `rdresp.as_pairs` reads both.
 pub fn hgetall(key: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.hgetall")
+    one_key("HGETALL", key, "")
 
 // `HINCRBY`.
 pub fn hincrby(key: Bytes, field: Bytes, delta: Int) -> RdCommand
-    todo("redis-nv.rdcmd.hincrby")
+    var tail: [Bytes] = [bytes.clone(key), bytes.clone(field)]
+    tail = push_int(var tail, delta)
+    assemble("HINCRBY", tail, [1], "integer")
 
 // ── lists ────────────────────────────────────────────────────────────
 
@@ -301,11 +540,16 @@ pub enum RdEnd
 
 // `LPUSH` or `RPUSH`.
 pub fn push(key: Bytes, end: RdEnd, values: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.push")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_all(var tail, values)
+    assemble(end_name("PUSH", end), tail, [1], "integer")
 
 // `LPOP` or `RPOP`, with a count.
 pub fn pop(key: Bytes, end: RdEnd, count: Int) -> RdCommand
-    todo("redis-nv.rdcmd.pop")
+    var tail: [Bytes] = [bytes.clone(key)]
+    if count > 0
+        tail = push_int(var tail, count)
+    assemble(end_name("POP", end), tail, [1], (if count > 0 then "array" else "bulk string"))
 
 // `BLPOP` or `BRPOP` — pop, and WAIT up to `timeout_ms` if the list
 // is empty.
@@ -316,50 +560,80 @@ pub fn pop(key: Bytes, end: RdEnd, count: Int) -> RdCommand
 // socket deadline than the command's disconnects itself.
 // `rdclient.blocking_call` is the entry point that gets that right.
 pub fn blocking_pop(keys: [Bytes], end: RdEnd, timeout_ms: Int) -> RdCommand
-    todo("redis-nv.rdcmd.blocking_pop")
+    var tail: [Bytes] = []
+    tail = push_all(var tail, keys)
+    // `BLPOP`'s timeout is in SECONDS and is a double; the parameter
+    // here is milliseconds because everything else that waits in this
+    // package counts milliseconds.
+    tail = push_float(var tail, timeout_ms as Float / 1000.0)
+    assemble(blocking_name(end), tail, tail_positions(list.len(keys)), "array")
 
 // `LRANGE`, with Redis's inclusive-at-both-ends indices and negative
 // offsets from the end.
 pub fn lrange(key: Bytes, start: Int, stop: Int) -> RdCommand
-    todo("redis-nv.rdcmd.lrange")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_int(var tail, start)
+    tail = push_int(var tail, stop)
+    assemble("LRANGE", tail, [1], "array")
 
 // `LLEN`.
 pub fn llen(key: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.llen")
+    one_key("LLEN", key, "integer")
 
 // ── sets ─────────────────────────────────────────────────────────────
 
 // `SADD`.
 pub fn sadd(key: Bytes, members: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.sadd")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_all(var tail, members)
+    assemble("SADD", tail, [1], "integer")
 
 // `SREM`.
 pub fn srem(key: Bytes, members: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.srem")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_all(var tail, members)
+    assemble("SREM", tail, [1], "integer")
 
 // `SMEMBERS` — every member.  A `~` set on RESP3 and an array on
 // RESP2; either way the ORDER MEANS NOTHING.
 pub fn smembers(key: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.smembers")
+    one_key("SMEMBERS", key, "")
 
 // `SISMEMBER`.
 pub fn sismember(key: Bytes, member: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.sismember")
+    assemble("SISMEMBER", [bytes.clone(key), bytes.clone(member)], [1], "integer")
 
 // ── sorted sets ──────────────────────────────────────────────────────
 
 // `ZADD`, with several score-member pairs.
 pub fn zadd(key: Bytes, scores: [Float], members: [Bytes], mode: RdSetMode) -> RdCommand
-    todo("redis-nv.rdcmd.zadd")
+    var tail: [Bytes] = [bytes.clone(key)]
+    let word = mode_word(mode)
+    if not str.is_empty(word)
+        tail = push_word(var tail, word)
+    var i = 0
+    let n = list.len(scores)
+    let m = list.len(members)
+    let count = math.min(m, n)
+    while i < count
+        tail = push_float(var tail, list.get(scores, i, 0.0))
+        tail = push_bytes(tail, list.get(members, i, bytes.zeros(0)))
+        i += 1
+    assemble("ZADD", tail, [1], "integer")
 
 // `ZSCORE` — answers a bulk string on RESP2 and a `,` double on
 // RESP3; `rdresp.as_double` reads both.
 pub fn zscore(key: Bytes, member: Bytes) -> RdCommand
-    todo("redis-nv.rdcmd.zscore")
+    assemble("ZSCORE", [bytes.clone(key), bytes.clone(member)], [1], "double")
 
 // `ZRANGE` by rank, optionally with the scores interleaved.
 pub fn zrange(key: Bytes, start: Int, stop: Int, with_scores: Bool) -> RdCommand
-    todo("redis-nv.rdcmd.zrange")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_int(var tail, start)
+    tail = push_int(var tail, stop)
+    if with_scores
+        tail = push_word(var tail, "WITHSCORES")
+    assemble("ZRANGE", tail, [1], "array")
 
 // `ZRANGEBYSCORE`, with the bounds as the strings Redis wants — a
 // number, `-inf`, `+inf`, or a `(` prefix for exclusive.
@@ -368,11 +642,16 @@ pub fn zrange(key: Bytes, start: Int, stop: Int, with_scores: Bool) -> RdCommand
 // because a client that took floats would have no way to express an
 // exclusive bound at all.
 pub fn zrange_by_score(key: Bytes, min: Str, max: Str, with_scores: Bool) -> RdCommand
-    todo("redis-nv.rdcmd.zrange_by_score")
+    var tail: [Bytes] = [bytes.clone(key), bytes.from_str(min), bytes.from_str(max)]
+    if with_scores
+        tail = push_word(var tail, "WITHSCORES")
+    assemble("ZRANGEBYSCORE", tail, [1], "array")
 
 // `ZREM`.
 pub fn zrem(key: Bytes, members: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.zrem")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_all(var tail, members)
+    assemble("ZREM", tail, [1], "integer")
 
 // ── streams ──────────────────────────────────────────────────────────
 
@@ -382,11 +661,52 @@ pub fn zrem(key: Bytes, members: [Bytes]) -> RdCommand
 // A string rather than a pair of integers, because `*` and
 // `<ms>-*` are both legal and neither is a pair.
 pub fn xadd(key: Bytes, id: Str, fields: [Bytes], values: [Bytes]) -> RdCommand
-    todo("redis-nv.rdcmd.xadd")
+    var tail: [Bytes] = [bytes.clone(key), bytes.from_str(id)]
+    tail = pair_tail(var tail, fields, values)
+    assemble("XADD", tail, [1], "bulk string")
 
 // `XRANGE`.
 pub fn xrange(key: Bytes, start: Str, end_id: Str, count: Int) -> RdCommand
-    todo("redis-nv.rdcmd.xrange")
+    var tail: [Bytes] = [bytes.clone(key), bytes.from_str(start), bytes.from_str(end_id)]
+    if count > 0
+        tail = push_word(var tail, "COUNT")
+        tail = push_int(var tail, count)
+    assemble("XRANGE", tail, [1], "array")
+
+// How many keys a `STREAMS` section can carry: the pairs have to match
+// and the shorter list is what has a both-halves partner.
+fn stream_count(keys: [Bytes], ids: [Str]) -> Int
+    let n = list.len(keys)
+    if list.len(ids) < n
+        list.len(ids)
+    else
+        n
+
+// The `STREAMS k… id…` tail.  The keys come one after the other and so
+// do the ids, which is the form Redis takes and not the pairing a
+// reader expects: the arguments after `STREAMS` are all the keys and
+// then all the ids.
+fn push_streams(var tail: [Bytes], keys: [Bytes], ids: [Str]) -> [Bytes]
+    let n = stream_count(keys, ids)
+    tail = push_word(var tail, "STREAMS")
+    var i = 0
+    while i < n
+        tail = push_bytes(tail, list.get(keys, i, bytes.zeros(0)))
+        i += 1
+    i = 0
+    while i < n
+        tail = push_word(var tail, list.get(ids, i, "0"))
+        i += 1
+    tail
+
+// The positions the `n` keys of a `STREAMS` tail start at.
+fn stream_positions(first: Int, n: Int) -> [Int]
+    var out: [Int] = []
+    var i = 0
+    while i < n
+        out = list.push(out, first + i)
+        i += 1
+    out
 
 // `XREAD`, optionally blocking.
 //
@@ -394,22 +714,58 @@ pub fn xrange(key: Bytes, start: Str, end_id: Str, count: Int) -> RdCommand
 // the mistake this signature makes visible rather than the flat
 // `XREAD STREAMS k1 k2 id1 id2` form does.
 pub fn xread(keys: [Bytes], ids: [Str], count: Int, block_ms: Int) -> RdCommand
-    todo("redis-nv.rdcmd.xread")
+    var tail: [Bytes] = []
+    if count > 0
+        tail = push_word(var tail, "COUNT")
+        tail = push_int(var tail, count)
+    if block_ms > 0
+        tail = push_word(var tail, "BLOCK")
+        tail = push_int(var tail, block_ms)
+    let first = list.len(tail) + 2
+    tail = push_streams(var tail, keys, ids)
+    assemble("XREAD", tail, stream_positions(first, stream_count(keys, ids)), "array")
 
 // `XGROUP CREATE`.
 pub fn xgroup_create(key: Bytes, group: Str, id: Str, mkstream: Bool) -> RdCommand
-    todo("redis-nv.rdcmd.xgroup_create")
+    assemble("XGROUP", group_tail(key, group, id, mkstream), [2], "integer")
 
 // `XREADGROUP`.
 pub fn xreadgroup(group: Str, consumer: Str, keys: [Bytes], ids: [Str], count: Int,
                   block_ms: Int) -> RdCommand
-    todo("redis-nv.rdcmd.xreadgroup")
+    var tail: [Bytes] = [bytes.from_str("GROUP"), bytes.from_str(group), bytes.from_str(consumer)]
+    if count > 0
+        tail = push_word(var tail, "COUNT")
+        tail = push_int(var tail, count)
+    if block_ms > 0
+        tail = push_word(var tail, "BLOCK")
+        tail = push_int(var tail, block_ms)
+    let first = list.len(tail) + 2
+    tail = push_streams(var tail, keys, ids)
+    assemble("XREADGROUP", tail, stream_positions(first, stream_count(keys, ids)), "array")
 
 // `XACK`.
 pub fn xack(key: Bytes, group: Str, ids: [Str]) -> RdCommand
-    todo("redis-nv.rdcmd.xack")
+    var tail: [Bytes] = [bytes.clone(key), bytes.from_str(group)]
+    for id in ids
+        tail = push_word(var tail, id)
+    assemble("XACK", tail, [1], "integer")
 
 // ── scanning ─────────────────────────────────────────────────────────
+
+// The `SCAN` tail: the cursor, then the options each spelled as a
+// word and a value.
+fn scan_tail(cursor: Int, match_pattern: Str, count: Int, type_filter: Str) -> [Bytes]
+    var tail: [Bytes] = [bytes.from_str(str.from_int(cursor))]
+    if not str.is_empty(match_pattern)
+        tail = push_word(var tail, "MATCH")
+        tail = push_word(var tail, match_pattern)
+    if count > 0
+        tail = push_word(var tail, "COUNT")
+        tail = push_int(var tail, count)
+    if not str.is_empty(type_filter)
+        tail = push_word(var tail, "TYPE")
+        tail = push_word(var tail, type_filter)
+    tail
 
 // `SCAN` — a cursor over the keyspace that does NOT block the server.
 //
@@ -424,10 +780,12 @@ pub fn xack(key: Bytes, group: Str, ids: [Str]) -> RdCommand
 // outage; a caller that really wants it can build it with `command`,
 // having typed the name.
 pub fn scan(cursor: Int, match_pattern: Str, count: Int, type_filter: Str) -> RdCommand
-    todo("redis-nv.rdcmd.scan")
+    assemble("SCAN", scan_tail(cursor, match_pattern, count, type_filter), [], "array")
 
 // `HSCAN`, `SSCAN` and `ZSCAN` share `SCAN`'s cursor rules and take a
 // key.
 pub fn scan_key(command_name: Str, key: Bytes, cursor: Int, match_pattern: Str,
                 count: Int) -> RdCommand
-    todo("redis-nv.rdcmd.scan_key")
+    var tail: [Bytes] = [bytes.clone(key)]
+    tail = push_all(var tail, scan_tail(cursor, match_pattern, count, ""))
+    assemble(str.upper(command_name), tail, [1], "array")

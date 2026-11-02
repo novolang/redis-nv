@@ -1,8 +1,6 @@
 // rderror.nv — what a Redis server refuses, and what goes wrong before
 // it gets the chance.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A REDIS ERROR IS A STRING WITH A CONVENTION IN IT, and the
 // convention is load-bearing even though nothing enforces it.  An
 // error reply is a line of text whose FIRST WORD is conventionally an
@@ -88,6 +86,69 @@ pub enum RdFault
     // arguments at all, or a key where the command wants none.
     RdBadCommand(detail: Str)
 
+// Two pieces of a sentence, with the second left out when it is empty.
+//
+// A helper rather than a `+` join at each site: a join written inside a
+// match arm is charged whether or not the arm runs.
+fn two_parts(a: Str, b: Str) -> Str
+    if str.is_empty(b)
+        a
+    else
+        "${a} ${b}"
+
+fn server_error_sentence(code: Str, message: Str) -> Str
+    two_parts(code, message)
+
+fn wrong_type_sentence(command: Str) -> Str
+    if str.is_empty(command)
+        "the key holds a different type than the command expects"
+    else
+        "${command}: the key holds a different type than the command expects"
+
+fn moved_sentence(slot: Int, host: Str, port: Int) -> Str
+    "slot ${slot} moved to ${host}:${port}"
+
+fn ask_sentence(slot: Int, host: Str, port: Int) -> Str
+    "slot ${slot} is migrating to ${host}:${port} — send ASKING first and do not remember it"
+
+fn connect_sentence(host: Str, port: Int, detail: Str) -> Str
+    two_parts("could not connect to ${host}:${port} —", detail)
+
+fn bad_frame_sentence(offset: Int, detail: Str) -> Str
+    two_parts("a frame did not decode at offset ${offset} —", detail)
+
+fn too_large_sentence(declared: Int, limit: Int) -> Str
+    "a frame declared ${declared} bytes, over the ${limit}-byte ceiling"
+
+fn reply_sentence(want: Str, got: Str) -> Str
+    "the reply is a ${got} where a ${want} was expected"
+
+fn timeout_sentence(operation: Str, ms: Int) -> Str
+    "the ${operation} timed out after ${ms} ms"
+
+// The sentence `message` and `describe` both answer.  One function so
+// the two can never drift.
+fn sentence(f: RdFault) -> Str
+    match f
+        RdServerError(code, message)        => server_error_sentence(code, message)
+        RdWrongType(command)                => wrong_type_sentence(command)
+        RdMoved(slot, host, port)           => moved_sentence(slot, host, port)
+        RdAsk(slot, host, port)             => ask_sentence(slot, host, port)
+        RdTryAgain(command)                 => two_parts("the server says to try again, on", command)
+        RdNoScript(sha)                     => two_parts("the script is not cached on this node:", sha)
+        RdLoading                           => "the server is loading its dataset and is not answering yet"
+        RdClusterDown(detail)               => two_parts("the cluster cannot serve this slot —", detail)
+        RdReadOnly                          => "this node is a replica and the command writes"
+        RdNotAuthenticated(detail)          => two_parts("the connection is not authenticated —", detail)
+        RdConnectFailed(host, port, detail) => connect_sentence(host, port, detail)
+        RdConnectionLost(during)            => two_parts("the connection was lost during", during)
+        RdBadFrame(offset, detail)          => bad_frame_sentence(offset, detail)
+        RdFrameTooLarge(declared, limit)    => too_large_sentence(declared, limit)
+        RdUnexpectedReply(want, got)        => reply_sentence(want, got)
+        RdProtocolTooOld(feature)           => two_parts("the server is too old for", feature)
+        RdTimedOut(operation, ms)           => timeout_sentence(operation, ms)
+        RdBadCommand(detail)                => two_parts("a command was built with a shape Redis cannot parse —", detail)
+
 // `RdFault` is an `Error`, which is what lets `Result<T, RdFault>`
 // exist at all — `rdresp`'s frame decode, `rdcmd`'s command building,
 // `rdclient`'s round trips, `rdpubsub`'s pump, `rdtx`'s MULTI/EXEC
@@ -100,10 +161,8 @@ impl Error for RdFault
     // meant to act on it and not report it; `rderror.is_instruction`
     // is the predicate that says which, and this sentence is what is
     // left to print when it answers false.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("redis-nv.RdFault.message")
+        sentence(self)
 
 // One line naming what went wrong, for a report a person reads.
 //
@@ -114,7 +173,74 @@ impl Error for RdFault
 //     println(rderror.describe(rderror.RdLoading))
 // ```
 pub fn describe(f: RdFault) -> Str
-    todo("redis-nv.rderror.describe")
+    sentence(f)
+
+// True when the first word of the text is an uppercase code word: a run
+// of `A`–`Z`, digits and `_`, and nothing else.  The convention's own
+// shape, which is what keeps prose that merely starts with a capital
+// letter from being read as a code.
+fn is_code_word(word: Str) -> Bool
+    if str.is_empty(word)
+        return false
+    var i = 0
+    while i < str.len(word)
+        let b = str.byte_at(word, i) ?? 0
+        let upper = b >= 65 and b <= 90
+        let digit = b >= 48 and b <= 57
+        if not upper and not digit and b != 95
+            return false
+        i += 1
+    true
+
+// The prose after the code word, with the single space that separated
+// them dropped.  With no code word the whole text is the prose — a
+// script's own error text has no code in it and is still the message.
+fn prose_after(text: Str, code: Str) -> Str
+    if str.is_empty(code)
+        str.trim(text)
+    else
+        str.trim(str.slice(text, str.len(code), str.len(text)))
+
+// Where the last `:` sits — the separator between an address and its
+// port, which for an IPv6 literal `[::1]:6380` is not the first one.
+fn last_colon(text: Str) -> ?Int
+    var seen: ?Int = None
+    var from = 0
+    loop
+        let hit = str.index_from(text, ":", from)
+        if hit == None
+            break
+        seen = hit
+        from = hit! + 1
+    seen
+
+// The fallback when a reply carries a redirect code but not a shape
+// this codec can take apart: a server error, not a redirection.
+// Answering a malformed `MOVED` with port 0 would send the next command
+// nowhere.
+fn server_fallback(text: Str) -> RdFault
+    let code = error_code(text)
+    RdServerError(code: code, message: prose_after(text, code))
+
+// A `MOVED`/`ASK` fault from the reply's slot and address, or the
+// fallback when the text is not shaped like one.
+fn redirect_fault(text: Str, as_ask: Bool) -> RdFault
+    let words = str.words(text)
+    if list.len(words) < 3
+        return server_fallback(text)
+    let slot = str.to_int(list.get(words, 1, "")) ?? -1
+    if slot < 0
+        return server_fallback(text)
+    let address = list.get(words, 2, "")
+    let Some(at) = last_colon(address) else return server_fallback(text)
+    let host = str.slice(address, 0, at)
+    let port = str.to_int(str.slice(address, at + 1, str.len(address))) ?? -1
+    if port < 0
+        return server_fallback(text)
+    if as_ask
+        RdAsk(slot: slot, host: host, port: port)
+    else
+        RdMoved(slot: slot, host: host, port: port)
 
 // Turn an error reply's text into a fault, splitting the code word
 // from the prose and recognising the four that are instructions.
@@ -133,7 +259,23 @@ pub fn describe(f: RdFault) -> Str
 //         f                => println("something else")
 // ```
 pub fn of_error_reply(text: Str) -> RdFault
-    todo("redis-nv.rderror.of_error_reply")
+    let code = error_code(text)
+    match code
+        "MOVED"       => redirect_fault(text, false)
+        "ASK"         => redirect_fault(text, true)
+        // The reply names the command, not the digest, and `RdTryAgain`
+        // carries a command — the caller is the only one that knows it.
+        "TRYAGAIN"    => RdTryAgain(command: "")
+        // `NOSCRIPT No matching script. Please use EVAL.` names no
+        // digest either; `EVAL` is what the caller has to send.
+        "NOSCRIPT"    => RdNoScript(sha: "")
+        "LOADING"     => RdLoading
+        "CLUSTERDOWN" => RdClusterDown(detail: prose_after(text, code))
+        "READONLY"    => RdReadOnly
+        "NOAUTH"      => RdNotAuthenticated(detail: prose_after(text, code))
+        "WRONGPASS"   => RdNotAuthenticated(detail: prose_after(text, code))
+        "WRONGTYPE"   => RdWrongType(command: "")
+        _             => RdServerError(code: code, message: prose_after(text, code))
 
 // The code word at the front of an error reply, or empty when it has
 // none.
@@ -149,7 +291,16 @@ pub fn of_error_reply(text: Str) -> RdFault
 //     println(rderror.error_code("WRONGTYPE Operation against a key"))
 // ```
 pub fn error_code(text: Str) -> Str
-    todo("redis-nv.rderror.error_code")
+    var i = 0
+    while i < str.len(text)
+        if (str.byte_at(text, i) ?? 0) == 32
+            break
+        i += 1
+    let head = str.slice(text, 0, i)
+    if is_code_word(head)
+        head
+    else
+        ""
 
 // True when this fault is an INSTRUCTION rather than a failure: a
 // redirection, a missing script, a retry, or a server still loading.
@@ -164,7 +315,13 @@ pub fn error_code(text: Str) -> Str
 //     println("${rderror.is_instruction(rderror.RdMoved(slot: 1, host: "h", port: 1))}")
 // ```
 pub fn is_instruction(f: RdFault) -> Bool
-    todo("redis-nv.rderror.is_instruction")
+    match f
+        RdMoved(_, _, _) => true
+        RdAsk(_, _, _)   => true
+        RdNoScript(_)    => true
+        RdTryAgain(_)    => true
+        RdLoading        => true
+        _                => false
 
 // True when the connection is no longer usable and has to be
 // discarded rather than reused.
@@ -174,7 +331,18 @@ pub fn is_instruction(f: RdFault) -> Bool
 // reconnected on every one of those reconnects constantly under
 // normal operation.
 pub fn is_fatal(f: RdFault) -> Bool
-    todo("redis-nv.rderror.is_fatal")
+    match f
+        RdConnectFailed(_, _, _) => true
+        RdConnectionLost(_)      => true
+        RdBadFrame(_, _)         => true
+        // The bytes of a frame this client will not read are still in
+        // the socket, so every later read starts mid-frame: unusable
+        // until a reconnect, however well the socket itself is.
+        RdFrameTooLarge(_, _)    => true
+        // A RESP2 server in a RESP3 conversation is a desynchronised
+        // one — a map and an array of pairs are not the same frame.
+        RdProtocolTooOld(_)      => true
+        _                        => false
 
 // True when resending the same command shortly is worth doing:
 // `TRYAGAIN`, `LOADING`, `CLUSTERDOWN`, a lost connection.
@@ -183,4 +351,11 @@ pub fn is_fatal(f: RdFault) -> Bool
 // place — `rdcluster` is what does that, and collapsing the two would
 // make a client resend a redirect to the node that redirected it.
 pub fn is_retryable(f: RdFault) -> Bool
-    todo("redis-nv.rderror.is_retryable")
+    match f
+        RdTryAgain(_)            => true
+        RdLoading                => true
+        RdClusterDown(_)         => true
+        RdConnectionLost(_)      => true
+        RdConnectFailed(_, _, _) => true
+        RdTimedOut(_, _)         => true
+        _                        => false

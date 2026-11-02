@@ -1,8 +1,6 @@
 // rdresp.nv — RESP2 and RESP3 as bytes in and frames out, and frames
 // in and bytes out.  No socket anywhere in it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THIS MODULE IS THE PACKAGE'S LOAD-BEARING INTERFACE, and it is one
 // enum and one predicate: `RdFrame`, and `is_push`.
 //
@@ -127,6 +125,267 @@ pub struct RdDecoded
 
 // ── framing ──────────────────────────────────────────────────────────
 
+// The offset of the `\r` that opens the line ending at or after `from`,
+// or `None` when the buffer does not hold one yet.  Every length in the
+// protocol is read by finding this first: a frame whose header has not
+// arrived whole has no length to check and no size to answer.
+fn crlf_from(buf: Bytes, from: Int) -> ?Int
+    var i = from
+    let n = bytes.len(buf)
+    while i + 1 < n
+        let c = bytes.byte_at(buf, i) ?? 0
+        if c == 13 and (bytes.byte_at(buf, i + 1) ?? 0) == 10
+            return Some(i)
+        i += 1
+    None
+
+// The offset of the `\r` that ends the line a type byte at `offset`
+// opens.  Only called once `frame_size` has seen the line whole.
+fn line_crlf(buf: Bytes, offset: Int) -> Int
+    crlf_from(buf, offset + 1) ?? -1
+
+// The offset just past the CRLF of a line that is known to be whole.
+fn header_end(buf: Bytes, offset: Int) -> Int
+    line_crlf(buf, offset) + 2
+
+// The text of a `+`, `-`, `:`, `(`, `,` or `#` line, without its type
+// byte and without its CRLF.
+fn line_text(buf: Bytes, offset: Int) -> Str
+    bytes.to_str(bytes.slice(buf, offset + 1, line_crlf(buf, offset)))
+
+// The decimal number a `$`, `*`, `%`, `~`, `>` or `=` header line
+// carries, or `None` when it is not a number.
+fn header_int(buf: Bytes, offset: Int) -> ?Int
+    str.to_int(bytes.to_str(bytes.slice(buf, offset + 1, line_crlf(buf, offset))))
+
+fn unknown_byte_detail(t: Int) -> Str
+    "the type byte is not one of the twelve — ${t}"
+
+fn not_a_number_detail(what: Str) -> Str
+    "${what} line is not a number"
+
+// The answer for a line whose CRLF has not arrived: more is due, unless
+// the bytes held already exceed what any frame may be, which is a line
+// that will not end.
+fn unfinished_line(buf: Bytes, offset: Int, max_bytes: Int) -> Result<?Int, rderror.RdFault>
+    let held = bytes.len(buf) - offset
+    if held > max_bytes
+        return Err(rderror.RdFrameTooLarge(declared: held, limit: max_bytes))
+    Ok(None)
+
+// The most levels of arrays, maps, sets, pushes and attributes one frame
+// may nest; a deeper frame is refused, because the decoder recurses once
+// per level.
+const MAX_NESTING = 128
+
+// How many bytes a whole frame at `offset` occupies.  Recursive
+// through aggregates: an array is not complete until its last element
+// is, and this is the function that says so without decoding anything.
+fn frame_size(buf: Bytes, offset: Int, max_bytes: Int, depth: Int) -> Result<?Int, rderror.RdFault>
+    let n = bytes.len(buf)
+    if offset < 0
+        return Err(rderror.RdBadFrame(offset: offset, detail: "the offset is below zero"))
+    if offset >= n
+        return Ok(None)
+    let t = bytes.byte_at(buf, offset) ?? -1
+    if t == 43 or t == 45 or t == 58 or t == 95 or t == 40 or t == 44 or t == 35
+        // A one-line frame: complete when its CRLF is.
+        let Some(end) = crlf_from(buf, offset + 1) else return unfinished_line(buf, offset, max_bytes)
+        return Ok(Some(end + 2 - offset))
+    if t == 36 or t == 33 or t == 61
+        // A byte string: header, payload, CRLF.  `$` alone may spell
+        // the null with -1.
+        let Some(end) = crlf_from(buf, offset + 1) else return unfinished_line(buf, offset, max_bytes)
+        let Some(declared) = header_int(buf, offset) else return Err(rderror.RdBadFrame(offset: offset, detail: not_a_number_detail("the length")))
+        let head = end + 2 - offset
+        if declared == -1 and t == 36
+            return Ok(Some(head))
+        if declared < 0
+            return Err(rderror.RdBadFrame(offset: offset, detail: "a negative length"))
+        if declared > max_bytes
+            return Err(rderror.RdFrameTooLarge(declared: declared, limit: max_bytes))
+        // THE CHECK THAT MATTERS: the declared length is compared with
+        // the bytes actually present before anything is read, so a `$`
+        // claiming two gigabytes over a six-byte buffer is refused
+        // rather than waited for.
+        if declared > n - offset - head - 2
+            return Ok(None)
+        return Ok(Some(head + declared + 2))
+    if t == 42 or t == 37 or t == 126 or t == 62
+        return group_size(buf, offset, max_bytes, t, depth)
+    if t == 124
+        // An attribute is metadata plus the frame it annotates: the
+        // size of both, because a skip has to leave the reader at the
+        // frame and not at the attribute.
+        let attribute = group_size(buf, offset, max_bytes, 124, depth)!
+        let Some(attr) = attribute else return Ok(None)
+        let annotated = frame_size(buf, offset + attr, max_bytes, depth + 1)!
+        let Some(frame) = annotated else return Ok(None)
+        return Ok(Some(attr + frame))
+    Err(rderror.RdBadFrame(offset: offset, detail: unknown_byte_detail(t)))
+
+// An aggregate's own size: the header line and the element frames.
+// `%` and `|` carry a PAIR count and so twice as many frames.
+fn group_size(buf: Bytes, offset: Int, max_bytes: Int, t: Int,
+              depth: Int) -> Result<?Int, rderror.RdFault>
+    if depth >= MAX_NESTING
+        return Err(rderror.RdBadFrame(offset: offset, detail: "the frame nests deeper than ${MAX_NESTING} levels"))
+    let Some(end) = crlf_from(buf, offset + 1) else return unfinished_line(buf, offset, max_bytes)
+    let Some(declared) = header_int(buf, offset) else return Err(rderror.RdBadFrame(offset: offset, detail: not_a_number_detail("the element count")))
+    let head = end + 2 - offset
+    if declared == -1
+        return Ok(Some(head))
+    if declared < 0
+        return Err(rderror.RdBadFrame(offset: offset, detail: "a negative element count"))
+    // A frame cannot hold more elements than it has bytes left — the
+    // smallest frame is one byte — so a count past the end of the
+    // buffer is an incomplete frame, and asking is cheap.  It is also
+    // what keeps the pair count below from overflowing.
+    let remaining = bytes.len(buf) - (offset + head)
+    if declared > remaining
+        return Ok(None)
+    let count = if t == 37 or t == 124
+        declared * 2
+    else
+        declared
+    var cursor = offset + head
+    var i = 0
+    while i < count
+        let one = frame_size(buf, cursor, max_bytes, depth + 1)!
+        let Some(size) = one else return Ok(None)
+        cursor = cursor + size
+        i += 1
+    Ok(Some(cursor - offset))
+
+// The frame at `offset`, decoded.
+fn frame_at(buf: Bytes, offset: Int, max_bytes: Int, depth: Int) -> Result<RdFrame, rderror.RdFault>
+    let t = bytes.byte_at(buf, offset) ?? -1
+    match t
+        43  => Ok(RdSimple(v: line_text(buf, offset)))
+        45  => Ok(RdError(v: line_text(buf, offset)))
+        // A bulk error carries bytes, and a Str of them is what the
+        // variant holds; nothing validates them.  The PAYLOAD is the
+        // text — `!21\r\nERR unknown command\r\n` — and the length
+        // line is not a message anybody can read.
+        33  => Ok(RdError(v: bulk_error_text(buf, offset)))
+        58  => int_frame(buf, offset)
+        44  => double_frame(buf, offset)
+        35  => bool_frame(buf, offset)
+        61  => verbatim_frame(buf, offset, max_bytes)
+        40  => Ok(RdBigNumber(v: line_text(buf, offset)))
+        95  => Ok(RdNull)
+        36  => bulk_frame(buf, offset)
+        42  => group_frame(buf, offset, max_bytes, 42, depth)
+        37  => group_frame(buf, offset, max_bytes, 37, depth)
+        126 => group_frame(buf, offset, max_bytes, 126, depth)
+        62  => group_frame(buf, offset, max_bytes, 62, depth)
+        // An attribute decodes as the map it is, and `decode` is what
+        // absorbs it into the frame it annotates — see the module
+        // comment.
+        124 => group_frame(buf, offset, max_bytes, 124, depth)
+        // cov: skip — unreachable: `frame_size` refuses every type byte this match does not know before `frame_at` is reached
+        _   => Err(rderror.RdBadFrame(offset: offset, detail: unknown_byte_detail(t)))
+
+// The text of a `!` bulk error: the payload, not the length line.
+fn bulk_error_text(buf: Bytes, offset: Int) -> Str
+    let declared = header_int(buf, offset) ?? 0
+    let from = header_end(buf, offset)
+    bytes.to_str(bytes.slice(buf, from, from + declared))
+
+fn int_frame(buf: Bytes, offset: Int) -> Result<RdFrame, rderror.RdFault>
+    match str.to_int(line_text(buf, offset))
+        None    => Err(rderror.RdBadFrame(offset: offset, detail: not_a_number_detail("the integer")))
+        Some(n) => Ok(RdInt(v: n))
+
+fn double_frame(buf: Bytes, offset: Int) -> Result<RdFrame, rderror.RdFault>
+    match str.to_float(line_text(buf, offset))
+        None    => Err(rderror.RdBadFrame(offset: offset, detail: not_a_number_detail("the double")))
+        Some(v) => Ok(RdDouble(v: v))
+
+fn bool_frame(buf: Bytes, offset: Int) -> Result<RdFrame, rderror.RdFault>
+    let c = bytes.byte_at(buf, offset + 1) ?? -1
+    if c == 116
+        Ok(RdBool(v: true))
+    elif c == 102
+        Ok(RdBool(v: false))
+    else
+        Err(rderror.RdBadFrame(offset: offset, detail: "a boolean is t or f"))
+
+fn verbatim_frame(buf: Bytes, offset: Int, max_bytes: Int) -> Result<RdFrame, rderror.RdFault>
+    let Some(declared) = header_int(buf, offset) else return Err(rderror.RdBadFrame(offset: offset, detail: not_a_number_detail("the length")))
+    // cov: skip — unreachable: `frame_size` has refused a negative length for `=` before this is called
+    if declared < 0
+        return Err(rderror.RdBadFrame(offset: offset, detail: "a negative length"))
+    // cov: skip — unreachable: `frame_size` has refused a length over the caller's ceiling before this is called
+    if declared > max_bytes
+        return Err(rderror.RdFrameTooLarge(declared: declared, limit: max_bytes))
+    let from = header_end(buf, offset)
+    // `=8\r\ntxt:hello\r\n` — three bytes of format, a colon, then the
+    // value.  The length counts all of them, so a body shorter than
+    // four bytes cannot carry a format hint at all.
+    if declared < 4
+        return Err(rderror.RdBadFrame(offset: offset, detail: "a verbatim string is shorter than its format hint"))
+    let body = bytes.slice(buf, from, from + declared)
+    Ok(RdVerbatim(format: bytes.to_str(bytes.slice(body, 0, 3)), v: bytes.slice(body, 4, bytes.len(body))))
+
+fn bulk_frame(buf: Bytes, offset: Int) -> Result<RdFrame, rderror.RdFault>
+    let Some(declared) = header_int(buf, offset) else return Err(rderror.RdBadFrame(offset: offset, detail: not_a_number_detail("the length")))
+    if declared == -1
+        return Ok(RdNull)
+    let from = header_end(buf, offset)
+    Ok(RdBulk(v: bytes.slice(buf, from, from + declared)))
+
+// The elements of an aggregate, and the variant its type byte names.
+fn group_frame(buf: Bytes, offset: Int, max_bytes: Int, t: Int,
+               depth: Int) -> Result<RdFrame, rderror.RdFault>
+    let Some(declared) = header_int(buf, offset) else return Err(rderror.RdBadFrame(offset: offset, detail: not_a_number_detail("the element count")))
+    if declared == -1
+        return Ok(RdNull)
+    // cov: skip — unreachable: `frame_size` has refused a negative element count before this is called
+    if declared < 0
+        return Err(rderror.RdBadFrame(offset: offset, detail: "a negative element count"))
+    let count = if t == 37 or t == 124
+        declared * 2
+    else
+        declared
+    var frames: [RdFrame] = []
+    var cursor = header_end(buf, offset)
+    var i = 0
+    while i < count
+        let one = decode_at(buf, cursor, max_bytes, depth + 1)!
+        let step = one.bytes
+        frames = list.push(frames, one.frame)
+        cursor = cursor + step
+        i += 1
+    // `|` carries a pair count like `%`, and a caller that receives
+    // one receives a map: `decode` is what lifts it out again.
+    if t == 37 or t == 124
+        Ok(RdMap(keys: every_other(frames, 0), values: every_other(frames, 1)))
+    elif t == 126
+        Ok(RdSet(v: frames))
+    elif t == 62
+        Ok(RdPush(v: frames))
+    else
+        Ok(RdArray(v: frames))
+
+fn every_other(frames: [RdFrame], start: Int) -> [RdFrame]
+    let left = list.len(frames) - start
+    let count = if left > 0
+        (left + 1) / 2
+    else
+        0
+    list.map(list.range(0, count), k => list.get(frames, start + 2 * k, RdNull))
+
+// The frame at `offset` with its attribute absorbed — see the module
+// comment.  A whole frame is what this asks for; `frame_length` is
+// what a read loop calls before it gets here.
+fn decode_at(buf: Bytes, offset: Int, max_bytes: Int,
+             depth: Int) -> Result<RdDecoded, rderror.RdFault>
+    let size = frame_size(buf, offset, max_bytes, depth)!
+    let Some(consumed) = size else return Err(rderror.RdBadFrame(offset: offset, detail: "the buffer does not hold a whole frame"))
+    let frame = frame_at(buf, offset, max_bytes, depth)!
+    Ok(RdDecoded { frame: frame, attribute_keys: [], attribute_values: [], bytes: consumed })
+
 // How many bytes a complete frame at `offset` occupies, or `None`
 // when the buffer does not hold a whole one yet.
 //
@@ -150,7 +409,7 @@ pub struct RdDecoded
 //         Err(_) => println("refused")
 // ```
 pub fn frame_length(buf: Bytes, offset: Int, max_bytes: Int) -> Result<?Int, rderror.RdFault>
-    todo("redis-nv.rdresp.frame_length")
+    frame_size(buf, offset, max_bytes, 0)
 
 // Decode one frame.
 //
@@ -168,7 +427,63 @@ pub fn frame_length(buf: Bytes, offset: Int, max_bytes: Int) -> Result<?Int, rde
 //         Err(_) => println("not a frame")
 // ```
 pub fn decode(buf: Bytes, offset: Int, max_bytes: Int) -> Result<RdDecoded, rderror.RdFault>
-    todo("redis-nv.rdresp.decode")
+    let t = bytes.byte_at(buf, offset) ?? -1
+    if t != 124
+        return decode_at(buf, offset, max_bytes, 0)
+    // The attribute, then the frame it annotates, and a caller sees
+    // only the second as the reply.
+    //
+    // THE ATTRIBUTE'S SIZE IS ITS OWN PAIRS AND NOT `frame_size`'s: an
+    // attribute's frame size folds in the frame it annotates, because a
+    // skip has to land past both, and stepping by that here would step
+    // past the reply as well.  `group_size` is the attribute alone.
+    let Some(attr_bytes) = group_size(buf, offset, max_bytes, 124, 0)! else return Err(rderror.RdBadFrame(offset: offset, detail: "the buffer does not hold a whole frame"))
+    let attribute = frame_at(buf, offset, max_bytes, 0)!
+    let annotated = decode_at(buf, offset + attr_bytes, max_bytes, 1)!
+    match attribute
+        RdMap(keys, values) => Ok(RdDecoded { frame: annotated.frame,
+            attribute_keys: keys,
+            attribute_values: values,
+            bytes: attr_bytes + annotated.bytes })
+        _                   => Ok(RdDecoded { frame: annotated.frame,
+            attribute_keys: [],
+            attribute_values: [],
+            bytes: attr_bytes + annotated.bytes })
+
+// ── encoding ─────────────────────────────────────────────────────────
+
+fn crlf() -> Bytes
+    bytes.from_str("\r\n")
+
+fn line_of(type_byte: Str, body: Str) -> Bytes
+    bytes.from_str("${type_byte}${body}\r\n")
+
+fn numbered(type_byte: Str, n: Int) -> Bytes
+    bytes.from_str("${type_byte}${n}\r\n")
+
+fn bulk_bytes(v: Bytes) -> Bytes
+    bytes.concat([numbered("$", bytes.len(v)), v, crlf()])
+
+fn frame_list(items: [RdFrame], protocol: RdProtocol) -> Result<Bytes, rderror.RdFault>
+    var parts: [Bytes] = []
+    for item in items
+        var one = encode(item, protocol)!
+        parts = list.push(parts, one)
+    Ok(bytes.concat(parts))
+
+fn map_bytes(keys: [RdFrame], values: [RdFrame],
+             protocol: RdProtocol) -> Result<Bytes, rderror.RdFault>
+    var pairs: [RdFrame] = []
+    var i = 0
+    let n = list.len(keys)
+    let m = list.len(values)
+    let count = math.min(m, n)
+    while i < count
+        pairs = list.push(pairs, list.get(keys, i, RdNull))
+        pairs = list.push(pairs, list.get(values, i, RdNull))
+        i += 1
+    let body = frame_list(pairs, protocol)!
+    Ok(bytes.concat([numbered("%", count), body]))
 
 // Encode a frame to the bytes that go on the wire.
 //
@@ -177,7 +492,57 @@ pub fn decode(buf: Bytes, offset: Int, max_bytes: Int) -> Result<RdDecoded, rder
 // rather than a silent downgrade to a bulk string, which would answer
 // a number where the peer expected one and be wrong only for `inf`.
 pub fn encode(f: RdFrame, protocol: RdProtocol) -> Result<Bytes, rderror.RdFault>
-    todo("redis-nv.rdresp.encode")
+    match f
+        RdSimple(v)           => Ok(line_of("+", v))
+        RdError(v)            => Ok(line_of("-", v))
+        RdInt(v)              => Ok(numbered(":", v))
+        RdBulk(v)             => Ok(bulk_bytes(v))
+        RdArray(v)            => array_bytes(v, protocol)
+        RdNull                => Ok(encode_null(protocol, false))
+        RdDouble(v)           => resp3_bytes(protocol, "double", double_bytes(v))
+        RdBool(v)             => resp3_bytes(protocol, "boolean", line_of("#", (if v then "t" else "f")))
+        RdVerbatim(format, v) => resp3_bytes(protocol, "verbatim string", verbatim_bytes(format, v))
+        RdBigNumber(v)        => resp3_bytes(protocol, "big number", line_of("(", v))
+        RdMap(keys, values)   =>
+            var wire = map_bytes(keys, values, protocol)!
+            resp3_bytes(protocol, "map", var wire)
+        RdSet(v)              =>
+            var wire = set_bytes(v, protocol)!
+            resp3_bytes(protocol, "set", var wire)
+        RdPush(v)             =>
+            var wire = push_bytes(v, protocol)!
+            resp3_bytes(protocol, "push", var wire)
+
+fn array_bytes(items: [RdFrame], protocol: RdProtocol) -> Result<Bytes, rderror.RdFault>
+    let body = frame_list(items, protocol)!
+    Ok(bytes.concat([numbered("*", list.len(items)), body]))
+
+fn set_bytes(items: [RdFrame], protocol: RdProtocol) -> Result<Bytes, rderror.RdFault>
+    let body = frame_list(items, protocol)!
+    Ok(bytes.concat([numbered("~", list.len(items)), body]))
+
+fn push_bytes(items: [RdFrame], protocol: RdProtocol) -> Result<Bytes, rderror.RdFault>
+    let body = frame_list(items, protocol)!
+    Ok(bytes.concat([numbered(">", list.len(items)), body]))
+
+fn double_bytes(v: Float) -> Bytes
+    line_of(",", str.from_float(v))
+
+fn verbatim_bytes(format: Str, v: Bytes) -> Bytes
+    let hint = if str.len(format) >= 3
+        str.slice(format, 0, 3)
+    else
+        format
+    let n = str.len(hint) + 1 + bytes.len(v)
+    bytes.concat([numbered("=", n), bytes.from_str("${hint}:"), v, crlf()])
+
+// A RESP3-only type, refused for a RESP2 peer rather than downgraded.
+fn resp3_bytes(protocol: RdProtocol, feature: Str,
+               var wire: Bytes) -> Result<Bytes, rderror.RdFault>
+    if protocol == RdResp3
+        Ok(wire)
+    else
+        Err(rderror.RdProtocolTooOld(feature: feature))
 
 // Encode the absent value for this protocol: `_\r\n` on RESP3, and
 // `$-1\r\n` on RESP2.
@@ -194,7 +559,12 @@ pub fn encode(f: RdFrame, protocol: RdProtocol) -> Result<Bytes, rderror.RdFault
 //     println("${bytes.len(rdresp.encode_null(rdresp.RdResp3, false))}")
 // ```
 pub fn encode_null(protocol: RdProtocol, as_array: Bool) -> Bytes
-    todo("redis-nv.rdresp.encode_null")
+    if protocol == RdResp3
+        bytes.from_str("_\r\n")
+    elif as_array
+        bytes.from_str("*-1\r\n")
+    else
+        bytes.from_str("$-1\r\n")
 
 // ── the rule ─────────────────────────────────────────────────────────
 
@@ -213,11 +583,15 @@ pub fn encode_null(protocol: RdProtocol, as_array: Bool) -> Bytes
 //     println("${rdresp.is_push(rdresp.RdPush(v: []))}")
 // ```
 pub fn is_push(f: RdFrame) -> Bool
-    todo("redis-nv.rdresp.is_push")
+    match f
+        RdPush(_) => true
+        _         => false
 
 // True when this frame is an error reply — `-` or `!`.
 pub fn is_error(f: RdFrame) -> Bool
-    todo("redis-nv.rdresp.is_error")
+    match f
+        RdError(_) => true
+        _          => false
 
 // True when this frame TYPE exists only in RESP3.
 //
@@ -231,7 +605,15 @@ pub fn is_error(f: RdFrame) -> Bool
 //     println("${rdresp.is_resp3_only(rdresp.RdDouble(v: 1.0))}")
 // ```
 pub fn is_resp3_only(f: RdFrame) -> Bool
-    todo("redis-nv.rdresp.is_resp3_only")
+    match f
+        RdSimple(_) => false
+        RdError(_)  => false
+        RdInt(_)    => false
+        RdBulk(_)   => false
+        RdArray(_)  => false
+        // Both RESP2 spellings of the absent value are RESP2.
+        RdNull      => false
+        _           => true
 
 // The type byte a frame is written as: `+`, `-`, `:`, `$`, `*`, `_`,
 // `,`, `#`, `=`, `(`, `%`, `~`, `>`.
@@ -239,7 +621,20 @@ pub fn is_resp3_only(f: RdFrame) -> Bool
 // Published so an error message can say "a `>` where a reply was
 // expected" rather than "an unexpected frame".
 pub fn type_byte(f: RdFrame) -> Int
-    todo("redis-nv.rdresp.type_byte")
+    match f
+        RdSimple(_)      => 0x2B
+        RdError(_)       => 0x2D
+        RdInt(_)         => 0x3A
+        RdBulk(_)        => 0x24
+        RdArray(_)       => 0x2A
+        RdNull           => 0x5F
+        RdDouble(_)      => 0x2C
+        RdBool(_)        => 0x23
+        RdVerbatim(_, _) => 0x3D
+        RdBigNumber(_)   => 0x28
+        RdMap(_, _)      => 0x25
+        RdSet(_)         => 0x7E
+        RdPush(_)        => 0x3E
 
 // A one-word name for a frame's type, for a report and for
 // `RdUnexpectedReply`'s two fields.
@@ -251,9 +646,25 @@ pub fn type_byte(f: RdFrame) -> Int
 //     println(rdresp.type_name(rdresp.RdNull))
 // ```
 pub fn type_name(f: RdFrame) -> Str
-    todo("redis-nv.rdresp.type_name")
+    match f
+        RdSimple(_)      => "simple string"
+        RdError(_)       => "error"
+        RdInt(_)         => "integer"
+        RdBulk(_)        => "bulk string"
+        RdArray(_)       => "array"
+        RdNull           => "null"
+        RdDouble(_)      => "double"
+        RdBool(_)        => "boolean"
+        RdVerbatim(_, _) => "verbatim string"
+        RdBigNumber(_)   => "big number"
+        RdMap(_, _)      => "map"
+        RdSet(_)         => "set"
+        RdPush(_)        => "push"
 
 // ── reading a frame as what a command promised ───────────────────────
+
+fn unexpected(want: Str, f: RdFrame) -> rderror.RdFault
+    rderror.RdUnexpectedReply(want: want, got: type_name(f))
 
 // The frame as a byte string, or `RdUnexpectedReply`.
 //
@@ -270,7 +681,13 @@ pub fn type_name(f: RdFrame) -> Str
 //         Err(_) => println("the wrong shape")
 // ```
 pub fn as_bulk(f: RdFrame) -> Result<?Bytes, rderror.RdFault>
-    todo("redis-nv.rdresp.as_bulk")
+    match f
+        RdBulk(v)   => Ok(Some(bytes.clone(v)))
+        // A simple string is a byte string: `SET` answers `+OK` and a
+        // caller reading it as one should not have to know that.
+        RdSimple(v) => Ok(Some(bytes.from_str(v)))
+        RdNull      => Ok(None)
+        _           => Err(unexpected("bulk string", f))
 
 // The frame as text.
 //
@@ -278,7 +695,9 @@ pub fn as_bulk(f: RdFrame) -> Result<?Bytes, rderror.RdFault>
 // value is arbitrary binary, so this reinterprets rather than
 // checking, and a caller storing binary should use `as_bulk`.
 pub fn as_text(f: RdFrame) -> Result<?Str, rderror.RdFault>
-    todo("redis-nv.rdresp.as_text")
+    match as_bulk(f)!
+        None    => Ok(None)
+        Some(v) => Ok(Some(bytes.to_str(v)))
 
 // The frame as an integer.
 //
@@ -287,7 +706,9 @@ pub fn as_text(f: RdFrame) -> Result<?Str, rderror.RdFault>
 // parse would make a client that mis-read a reply carry on with a
 // plausible number.
 pub fn as_int(f: RdFrame) -> Result<Int, rderror.RdFault>
-    todo("redis-nv.rdresp.as_int")
+    match f
+        RdInt(v) => Ok(v)
+        _        => Err(unexpected("integer", f))
 
 // The frame as a double, accepting RESP2's bulk-string spelling as
 // well as RESP3's `,`.
@@ -297,16 +718,31 @@ pub fn as_int(f: RdFrame) -> Result<Int, rderror.RdFault>
 // string on RESP2 and a `,` on RESP3, and a caller should not have to
 // know which protocol it negotiated.
 pub fn as_double(f: RdFrame) -> Result<Float, rderror.RdFault>
-    todo("redis-nv.rdresp.as_double")
+    match f
+        RdDouble(v) => Ok(v)
+        RdBulk(v)   => bulk_double(bytes.to_str(v), f)
+        _           => Err(unexpected("double", f))
+
+fn bulk_double(text: Str, f: RdFrame) -> Result<Float, rderror.RdFault>
+    match str.to_float(text)
+        None    => Err(unexpected("double", f))
+        Some(v) => Ok(v)
 
 // The frame as a boolean, accepting RESP2's `:0`/`:1` as well as
 // RESP3's `#`.
 pub fn as_bool(f: RdFrame) -> Result<Bool, rderror.RdFault>
-    todo("redis-nv.rdresp.as_bool")
+    match f
+        RdBool(v) => Ok(v)
+        RdInt(v)  => Ok(v != 0)
+        _         => Err(unexpected("boolean", f))
 
 // The frame as a list of frames, accepting an array, a set or a push.
 pub fn as_list(f: RdFrame) -> Result<[RdFrame], rderror.RdFault>
-    todo("redis-nv.rdresp.as_list")
+    match f
+        RdArray(v) => Ok(v[:])
+        RdSet(v)   => Ok(v[:])
+        RdPush(v)  => Ok(v[:])
+        _          => Err(unexpected("array", f))
 
 // The frame as alternating keys and values, accepting RESP3's `%` and
 // RESP2's flat array.
@@ -331,7 +767,18 @@ pub struct RdPairs
 
 // Read a reply as pairs.
 pub fn as_pairs(f: RdFrame) -> Result<RdPairs, rderror.RdFault>
-    todo("redis-nv.rdresp.as_pairs")
+    match f
+        RdMap(keys, values) => Ok(RdPairs { keys: keys, values: values })
+        // RESP2's flat spelling: an odd count is not pairs at all, and
+        // answering pairs with a value in the key list would make
+        // every later field off by one.
+        RdArray(v)          => flat_pairs(v, f)
+        _                   => Err(unexpected("map or flat array", f))
+
+fn flat_pairs(v: [RdFrame], f: RdFrame) -> Result<RdPairs, rderror.RdFault>
+    if list.len(v) % 2 != 0
+        return Err(unexpected("map or flat array", f))
+    Ok(RdPairs { keys: every_other(v, 0), values: every_other(v, 1) })
 
 // The error a frame carries, as a fault, or `None` when it is not an
 // error.
@@ -339,4 +786,6 @@ pub fn as_pairs(f: RdFrame) -> Result<RdPairs, rderror.RdFault>
 // Runs the text through `rderror.of_error_reply`, so a `MOVED`
 // arrives as `RdMoved` and not as a string a caller has to parse.
 pub fn as_fault(f: RdFrame) -> ?rderror.RdFault
-    todo("redis-nv.rdresp.as_fault")
+    match f
+        RdError(v) => Some(rderror.of_error_reply(v))
+        _          => None

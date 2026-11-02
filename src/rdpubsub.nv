@@ -1,8 +1,6 @@
 // rdpubsub.nv — a subscription as a VALUE the host pumps, and the
 // rule that makes RESP2 and RESP3 different programs.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A SUBSCRIPTION IS A VALUE AND NOT A CALLBACK.  `RdSubscription`
 // holds what is subscribed and what has arrived; `pump` advances it
 // one message at a time and answers.  A callback would put the
@@ -91,6 +89,169 @@ pub struct RdPumped
     // not an error.
     message: ?RdMessage
 
+// ── building blocks ──────────────────────────────────────────────────
+
+// One frame's element as text, or empty.
+fn text_at(frames: [rdresp.RdFrame], i: Int) -> Str
+    let Ok(found) = rdresp.as_text(list.get(frames, i, rdresp.RdNull)) else return ""
+    let Some(v) = found else return ""
+    str.clone(v)
+
+// One frame's element as a payload, or empty bytes.
+//
+// Empty rather than an error, because a payload that is not a bulk
+// string is still a message: `as_bulk` on a null answers nothing and
+// on an integer answers a fault, and neither is worth dropping a
+// message over.
+fn payload_at(frames: [rdresp.RdFrame], i: Int) -> Bytes
+    let Ok(found) = rdresp.as_bulk(list.get(frames, i, rdresp.RdNull)) else return bytes.zeros(0)
+    let Some(v) = found else return bytes.zeros(0)
+    bytes.clone(v)
+
+// One frame's element as an integer, or zero.
+fn int_at(frames: [rdresp.RdFrame], i: Int) -> Int
+    let Ok(v) = rdresp.as_int(list.get(frames, i, rdresp.RdNull)) else return 0
+    v
+
+// The verbs whose ack this module reads as a confirmation — see the
+// module comment on a confirmation being a push too.
+fn is_ack_verb(kind: Str) -> Bool
+    kind == "subscribe" or kind == "unsubscribe"
+        or kind == "psubscribe" or kind == "punsubscribe"
+        or kind == "ssubscribe" or kind == "sunsubscribe"
+
+// `VERB` then every one of `items`.
+//
+// A shard channel IS a key — a slot-routed one, which is why it does
+// not cross a cluster — so `SSUBSCRIBE` carries its position and the
+// other five verbs carry none.
+fn named(verb: Str, items: [Str]) -> rdcmd.RdCommand
+    var args: [Bytes] = [bytes.from_str(verb)]
+    list.append(args, list.map(list.range(0, list.len(items)), i => bytes.from_str(list.get(items, i, ""))))
+    var positions: [Int] = []
+    if verb == "SSUBSCRIBE"
+        positions = list.push(positions, 1)
+    rdcmd.command(args, positions, "")
+
+// The subscription with a different connection and nothing else
+// changed.
+fn on_conn(s: RdSubscription, c: rdclient.RdConn) -> RdSubscription
+    RdSubscription { conn: c, channels: s.channels, patterns: s.patterns,
+                   shard_channels: s.shard_channels, server_count: s.server_count,
+                   pending: s.pending }
+
+// The subscription with a different message queue and nothing else
+// changed.
+fn on_pending(s: RdSubscription, pending: [RdMessage]) -> RdSubscription
+    RdSubscription { conn: s.conn, channels: s.channels, patterns: s.patterns,
+                   shard_channels: s.shard_channels, server_count: s.server_count,
+                   pending: pending }
+
+// One or more, for a count of confirmations still to read.
+fn at_least_one(n: Int) -> Int
+    if n < 1
+        1
+    else
+        n
+
+// True when a fault is a deadline passing rather than something
+// breaking.
+//
+// The distinction `pump` is built on: a deadline is the caller's loop
+// coming back to it, and a fault is the caller's loop ending.
+fn is_deadline(f: rderror.RdFault) -> Bool
+    match f
+        RdTimedOut(_, _) => true
+        _                => false
+
+// True when a decoded frame is a confirmation rather than traffic.
+fn is_ack(m: RdMessage) -> Bool
+    match m
+        RdSubscribeAck(_, _, _) => true
+        _                       => false
+
+// `names` with one name added, or with every copy of it removed.
+fn with_name(xs: [Str], name: Str, add: Bool) -> [Str]
+    var out = list.clone(xs)
+    if add
+        if not list.contains(out, name)
+            out = list.push(out, str.clone(name))
+    else
+        var i = list.len(out) - 1
+        while i >= 0
+            if list.get(out, i, "") == name
+                out = list.concat(list.slice(out, 0, i), list.slice(out, i + 1, list.len(out)))
+            i -= 1
+    out
+
+// Fold one arriving frame into the subscription.
+//
+// AN ACK IS STATE AND NOT NOISE: the count is the only place the
+// server says how many subscriptions this connection holds, and the
+// lists are what a caller compares it with — see the module comment on
+// a lost subscribe.  Anything else is payload: it waits in `pending`
+// rather than being dropped, including a push this module cannot name.
+fn track(s: RdSubscription, m: RdMessage) -> RdSubscription
+    match m
+        RdSubscribeAck(kind, channel, count) =>
+            var chans = list.clone(s.channels)
+            var pats = list.clone(s.patterns)
+            var shards = list.clone(s.shard_channels)
+            // An `UNSUBSCRIBE` with nothing subscribed answers ONE ack
+            // with a null channel and count zero, which is why this is
+            // an update to the count and not to any list.
+            if not str.is_empty(channel)
+                if kind == "subscribe"
+                    chans = with_name(chans, channel, true)
+                else if kind == "unsubscribe"
+                    chans = with_name(chans, channel, false)
+                else if kind == "psubscribe"
+                    pats = with_name(pats, channel, true)
+                else if kind == "punsubscribe"
+                    pats = with_name(pats, channel, false)
+                else if kind == "ssubscribe"
+                    shards = with_name(shards, channel, true)
+                else if kind == "sunsubscribe"
+                    shards = with_name(shards, channel, false)
+            RdSubscription { conn: s.conn, channels: chans, patterns: pats,
+                           shard_channels: shards, server_count: count, pending: s.pending }
+        _                                    =>
+            var pending = list.clone(s.pending)
+            pending = list.push(pending, m)
+            on_pending(s, pending)
+
+// Send a subscribe or unsubscribe verb and read the acks.
+//
+// ONE ACK PER SUBSCRIPTION THE COMMAND NAMED, which is the arithmetic
+// a caller gets wrong: `SUBSCRIBE a b` answers two confirmations and
+// `UNSUBSCRIBE` with no arguments answers one per subscription it
+// dropped — or a single ack with a null channel when there were none,
+// which is why `expected` is passed in rather than counted from what
+// went out.
+//
+// A message that arrives while the acks are being read is queued and
+// not lost — see `track`.
+fn confirm(s: RdSubscription, verb: Str, items: [Str],
+           expected: Int) -> Result<RdSubscription, rderror.RdFault> [net, time]
+    let sent = rdclient.send(s.conn, named(verb, items))!
+    var sub = on_conn(s, sent)
+    var seen = 0
+    while seen < expected
+        let got = rdclient.read_frame(sub.conn, 0)!
+        sub = on_conn(sub, got.conn)
+        // AN ERROR REPLY IS A REPLY: the connection is healthy and the
+        // command was refused, which is a fault to answer and not a
+        // socket to give up on — see `rderror.is_fatal`.
+        match rdresp.as_fault(got.reply)
+            Some(f) =>
+                return Err(f)
+            None    =>
+                let m = of_push(got.reply)
+                if is_ack(m)
+                    seen += 1
+                sub = track(sub, m)
+    Ok(sub)
+
 // ── the two-connection question ──────────────────────────────────────
 
 // True when this connection needs a SECOND connection for commands
@@ -109,7 +270,12 @@ pub struct RdPumped
 //         Ok(c)  => println("${rdpubsub.requires_second_connection(c)}")
 // ```
 pub fn requires_second_connection(c: rdclient.RdConn) -> Bool
-    todo("redis-nv.rdpubsub.requires_second_connection")
+    // Answered from the connection's OWN protocol and not from a
+    // setting, because the protocol is what the server agreed to — a
+    // caller that asked for RESP3 and got a server too old to give it
+    // is a caller with the RESP2 rule, and the connection already
+    // knows which one it has.
+    rdclient.protocol_of(c) == rdresp.RdResp2
 
 // True when this command is one a subscribed RESP2 connection is
 // still allowed to send: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`,
@@ -121,7 +287,20 @@ pub fn requires_second_connection(c: rdclient.RdConn) -> Bool
 // rejection arrives as an ordinary error and looks like the command
 // being wrong rather than the connection being subscribed.
 pub fn allowed_while_subscribed(cmd: rdcmd.RdCommand) -> Bool
-    todo("redis-nv.rdpubsub.allowed_while_subscribed")
+    // The list is Redis's own, verbatim: the five subscribe verbs,
+    // `PING` — whose reply is an array on a subscribed connection,
+    // which is why it is allowed rather than usable — `QUIT`, and
+    // `RESET` (Redis 6.2), which leaves the subscribed state without
+    // dropping the connection.
+    var verbs: [Str] = ["SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE",
+                        "SSUBSCRIBE", "SUNSUBSCRIBE", "PING", "QUIT", "RESET"]
+    let name = rdcmd.name_of(cmd)
+    var i = 0
+    while i < list.len(verbs)
+        if list.get(verbs, i, "") == name
+            return true
+        i += 1
+    false
 
 // ── subscribing ──────────────────────────────────────────────────────
 
@@ -142,12 +321,21 @@ pub fn allowed_while_subscribed(cmd: rdcmd.RdCommand) -> Bool
 //         Ok(c)  => println("${list.len(rdpubsub.subscription(c).channels)}")
 // ```
 pub fn subscription(c: rdclient.RdConn) -> RdSubscription
-    todo("redis-nv.rdpubsub.subscription")
+    // Nothing subscribed and the server has not been asked anything,
+    // so the count starts at zero and agrees with the lists — which is
+    // the comparison a caller reads it for.
+    RdSubscription { conn: c, channels: [], patterns: [], shard_channels: [],
+                   server_count: 0, pending: [] }
 
 // Subscribe to channels by name.
 pub fn subscribe(s: RdSubscription,
                  channels: [Str]) -> Result<RdSubscription, rderror.RdFault> [net, time]
-    todo("redis-nv.rdpubsub.subscribe")
+    // One confirmation per channel named, which is what makes the
+    // answer a subscription that has actually subscribed: the
+    // lists are updated from the SERVER's acks rather than from what
+    // went out, so a channel the server refused to confirm is not in
+    // the list pretending to be.
+    confirm(s, "SUBSCRIBE", channels, list.len(channels))
 
 // Subscribe to channels by glob pattern.
 //
@@ -155,7 +343,7 @@ pub fn subscribe(s: RdSubscription,
 // elements and not three — which is what `RdPatternMessage` is for.
 pub fn psubscribe(s: RdSubscription,
                   patterns: [Str]) -> Result<RdSubscription, rderror.RdFault> [net, time]
-    todo("redis-nv.rdpubsub.psubscribe")
+    confirm(s, "PSUBSCRIBE", patterns, list.len(patterns))
 
 // Subscribe to shard channels (Redis 7's `SSUBSCRIBE`).
 //
@@ -166,18 +354,31 @@ pub fn psubscribe(s: RdSubscription,
 // know before choosing it.
 pub fn ssubscribe(s: RdSubscription,
                   channels: [Str]) -> Result<RdSubscription, rderror.RdFault> [net, time]
-    todo("redis-nv.rdpubsub.ssubscribe")
+    confirm(s, "SSUBSCRIBE", channels, list.len(channels))
 
 // Unsubscribe from channels, or from all of them when the list is
 // empty.
 pub fn unsubscribe(s: RdSubscription,
                    channels: [Str]) -> Result<RdSubscription, rderror.RdFault> [net, time]
-    todo("redis-nv.rdpubsub.unsubscribe")
+    // An empty list means every channel, and the server answers one
+    // confirmation per channel it dropped — or ONE with a null channel
+    // when it was holding none, which is why the floor is one and not
+    // zero: expecting none would leave that ack to arrive as the next
+    // caller's reply.
+    let expected = if list.is_empty(channels)
+        at_least_one(list.len(s.channels))
+    else
+        list.len(channels)
+    confirm(s, "UNSUBSCRIBE", channels, expected)
 
 // Unsubscribe from patterns, or from all of them.
 pub fn punsubscribe(s: RdSubscription,
                     patterns: [Str]) -> Result<RdSubscription, rderror.RdFault> [net, time]
-    todo("redis-nv.rdpubsub.punsubscribe")
+    let expected = if list.is_empty(patterns)
+        at_least_one(list.len(s.patterns))
+    else
+        list.len(patterns)
+    confirm(s, "PUNSUBSCRIBE", patterns, expected)
 
 // ── pumping ──────────────────────────────────────────────────────────
 
@@ -203,7 +404,35 @@ pub fn punsubscribe(s: RdSubscription,
 //                 Err(_) => println("the connection went away")
 // ```
 pub fn pump(s: RdSubscription, timeout_ms: Int) -> Result<RdPumped, rderror.RdFault> [net, time]
-    todo("redis-nv.rdpubsub.pump")
+    // What has already arrived comes first and without touching the
+    // socket.  That is what `pending` is for, and it is not a rare
+    // case: a caller pumping slower than the publisher is the normal
+    // one.
+    if not list.is_empty(s.pending)
+        let Some(m) = list.first(s.pending) else return Ok(RdPumped { subscription: s, message: None })
+        return Ok(RdPumped { subscription: on_pending(s, list.drop(s.pending, 1)), message: Some(m) })
+    // Nothing waiting, so the socket.  ONE frame, decoded whatever it
+    // turns out to be: a message, a confirmation arriving late, a push
+    // this module cannot name.  Dropping any of the three would be a
+    // client that quietly forgets something the server said, and
+    // `is_message` is the predicate the caller branches on instead.
+    match rdclient.read_frame(s.conn, timeout_ms)
+        Err(f)  =>
+            // A deadline is the caller's own loop coming back to it and
+            // not a failure — see the doc comment.
+            if is_deadline(f)
+                Ok(RdPumped { subscription: s, message: None })
+            else
+                Err(f)
+        Ok(got) =>
+            // An error reply ends this call as a fault and NOT as a
+            // broken connection: the server answered, which is the
+            // difference between a refused command and a lost socket.
+            match rdresp.as_fault(got.reply)
+                Some(f) => Err(f)
+                None    =>
+                    let m = of_push(got.reply)
+                    Ok(RdPumped { subscription: track(on_conn(s, got.conn), m), message: Some(m) })
 
 // Take every message already decoded, without reading the socket.
 //
@@ -215,7 +444,10 @@ pub struct RdDrained
 
 // Drain.
 pub fn drain(s: RdSubscription) -> RdDrained
-    todo("redis-nv.rdpubsub.drain")
+    // A COPY of the queue, with an empty one left behind: the caller
+    // may write what it was handed and the subscription is still the
+    // caller's.
+    RdDrained { subscription: on_pending(s, []), messages: s.pending[:] }
 
 // Decode one push frame into a message.
 //
@@ -233,7 +465,33 @@ pub fn drain(s: RdSubscription) -> RdDrained
 //         m                      => println("something else")
 // ```
 pub fn of_push(f: rdresp.RdFrame) -> RdMessage
-    todo("redis-nv.rdpubsub.of_push")
+    // A message is a PUSH on RESP3 and an ORDINARY ARRAY on RESP2 —
+    // the ambiguity the module comment is about — so the elements are
+    // read out of either, which is what `as_list` accepting a push, an
+    // array and a set is for.
+    let Ok(frames) = rdresp.as_list(f) else return RdOtherPush(frame: f)
+    if list.len(frames) == 0
+        return RdOtherPush(frame: f)
+    // THE FIRST ELEMENT IS THE VERB — see the module comment.  A
+    // confirmation that is read as a message is a message the
+    // application never sent, once per subscribe, forever.
+    let kind = text_at(frames, 0)
+    if is_ack_verb(kind)
+        return RdSubscribeAck(kind: kind, channel: text_at(frames, 1), count: int_at(frames, 2))
+    if kind == "message"
+        return RdChannelMessage(channel: text_at(frames, 1), payload: payload_at(frames, 2))
+    if kind == "smessage"
+        return RdShardMessage(channel: text_at(frames, 1), payload: payload_at(frames, 2))
+    // FOUR elements and not three: the pattern arrives as well as the
+    // channel, which is the whole reason a pattern message is its own
+    // variant — and why a three-element decode drops every one of
+    // them.  Fewer than four elements is not a pattern message, so it
+    // is carried rather than guessed at.
+    if kind == "pmessage" and list.len(frames) >= 4
+        return RdPatternMessage(pattern: text_at(frames, 1), channel: text_at(frames, 2),
+                                payload: payload_at(frames, 3))
+    // A push this module cannot name.  CARRIED — see the variant.
+    RdOtherPush(frame: f)
 
 // True when a message is an actual message rather than a
 // confirmation or an unrecognised push.
@@ -241,7 +499,16 @@ pub fn of_push(f: rdresp.RdFrame) -> RdMessage
 // The predicate an application's loop branches on, so that
 // `RdSubscribeAck` cannot be mistaken for traffic.
 pub fn is_message(m: RdMessage) -> Bool
-    todo("redis-nv.rdpubsub.is_message")
+    // The three kinds of traffic and nothing else.  A confirmation is
+    // not a message and an unrecognised push is not a message this
+    // module can vouch for — the first because treating it as one
+    // invents a message, the second because a caller that wants to act
+    // on it has to have matched it and said so.
+    match m
+        RdChannelMessage(_, _)    => true
+        RdPatternMessage(_, _, _) => true
+        RdShardMessage(_, _)      => true
+        _                         => false
 
 // ── publishing ───────────────────────────────────────────────────────
 
@@ -252,8 +519,18 @@ pub fn is_message(m: RdMessage) -> Bool
 // back is the one the node answering happened to see.  Worth knowing
 // before building anything on it.
 pub fn publish(channel: Str, payload: Bytes) -> rdcmd.RdCommand
-    todo("redis-nv.rdpubsub.publish")
+    // NO key position, and that is the difference from `spublish`: an
+    // ordinary `PUBLISH` is broadcast by the node it arrives at and
+    // does not belong to a slot, so a cluster client sends it
+    // anywhere.
+    rdcmd.command([bytes.from_str("PUBLISH"), bytes.from_str(channel), bytes.clone(payload)],
+                  [], "integer")
 
 // `SPUBLISH` — the shard sibling, routed by slot.
 pub fn spublish(channel: Str, payload: Bytes) -> rdcmd.RdCommand
-    todo("redis-nv.rdpubsub.spublish")
+    // THE CHANNEL IS THE KEY.  A shard channel is assigned to a slot
+    // by the same hash as any other key, which is exactly why it does
+    // not cross a cluster — so this command carries its key position
+    // and `publish` does not.
+    rdcmd.command([bytes.from_str("SPUBLISH"), bytes.from_str(channel), bytes.clone(payload)],
+                  [1], "integer")

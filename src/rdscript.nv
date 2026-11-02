@@ -1,8 +1,6 @@
 // rdscript.nv — `EVAL` and `EVALSHA`, and the optimistic pattern that
 // makes the second one worth having.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE PATTERN IS SEND-THE-DIGEST-AND-FALL-BACK, and it is the whole
 // reason this module exists rather than a `command(["EVAL", …])`.  A
 // script's body may be kilobytes; its SHA-1 digest is forty
@@ -40,6 +38,7 @@
 // is otherwise identical, so `fcall` sits beside `eval` rather than
 // in a module of its own.
 
+use hashing
 use rdcmd
 use rderror
 
@@ -70,6 +69,54 @@ pub struct RdScriptCache
     // a cache being flushed, and that is worth seeing.
     fallbacks: Int
 
+// ── building blocks ──────────────────────────────────────────────────
+
+fn push_word(var xs: [Bytes], w: Str) -> [Bytes]
+    xs = list.push(xs, bytes.from_str(w))
+    xs
+
+fn push_int(var xs: [Bytes], n: Int) -> [Bytes]
+    xs = list.push(xs, bytes.from_str(str.from_int(n)))
+    xs
+
+fn push_blob(var xs: [Bytes], v: Bytes) -> [Bytes]
+    xs = list.push(xs, bytes.clone(v))
+    xs
+
+// Every element of `more`, on the end of `xs`.
+//
+// The name is distinct from `rdcmd`'s private helper of the same
+// shape: privacy is per MODULE, so reusing the name here would be two
+// functions and not one.
+fn append_all(var xs: [Bytes], more: [Bytes]) -> [Bytes]
+    list.append(xs,
+        list.map(list.range(0, list.len(more)), i => bytes.clone(list.get(more, i, bytes.zeros(0)))))
+    xs
+
+// `NAME <head> <numkeys> <key…> <arg…>` — the shape `EVAL`, `EVALSHA`,
+// `EVAL_RO`, `FCALL` and their read-only forms all have.
+//
+// ONE BUILDER FOR THE FIVE COMMANDS, because the COUNT is the part
+// that has to be right — it is what separates the keys from the
+// arguments and what a cluster client routes on — and a count written
+// out five times is four chances to write it wrong.  `head` is the
+// script body, the digest, or the function name, and it sits in one
+// place in the argument list whichever of them it is.
+fn counted_command(name: Str, head: Bytes, keys: [Bytes], args: [Bytes]) -> rdcmd.RdCommand
+    var parts: [Bytes] = []
+    parts = push_word(var parts, name)
+    parts = push_blob(var parts, head)
+    parts = push_int(var parts, list.len(keys))
+    var positions: [Int] = []
+    // The head and the count take positions 1 and 2, so the keys start
+    // at 3 — and `positions` is 1-based over `args`, the same unit
+    // `rdcmd.keys_of` reads.
+    for i in 0..list.len(keys)
+        positions = list.push(positions, 3 + i)
+        parts = list.push(parts, bytes.clone(list.get(keys, i, bytes.zeros(0))))
+    parts = append_all(var parts, args)
+    rdcmd.command(parts, positions, "")
+
 // ── the digest ───────────────────────────────────────────────────────
 
 // The SHA-1 of a script body, as forty lowercase hex characters.
@@ -89,7 +136,7 @@ pub struct RdScriptCache
 //     println(rdscript.digest_of("return 1"))
 // ```
 pub fn digest_of(body: Str) -> Str
-    todo("redis-nv.rdscript.digest_of")
+    bytes.to_hex(hashing.sha1(bytes.from_str(body)))
 
 // A call from a body, with its digest computed.
 //
@@ -100,7 +147,7 @@ pub fn digest_of(body: Str) -> Str
 //     println(rdscript.script("return 1", [], []).sha)
 // ```
 pub fn script(body: Str, keys: [Bytes], args: [Bytes]) -> RdScriptCall
-    todo("redis-nv.rdscript.script")
+    RdScriptCall { body: body, sha: digest_of(body), keys: keys, args: args }
 
 // A call from a digest alone, for a script whose body the caller does
 // not have.
@@ -109,7 +156,10 @@ pub fn script(body: Str, keys: [Bytes], args: [Bytes]) -> RdScriptCall
 // the caller as a fault rather than being handled.  That is the
 // honest outcome and the reason `script` is the one to prefer.
 pub fn script_by_digest(sha: Str, keys: [Bytes], args: [Bytes]) -> RdScriptCall
-    todo("redis-nv.rdscript.script_by_digest")
+    // The body is empty rather than absent, and that is what makes
+    // `eval` refuse this call instead of sending an `EVAL` with no
+    // script in it.
+    RdScriptCall { body: "", sha: sha, keys: keys, args: args }
 
 // ── the cache ────────────────────────────────────────────────────────
 
@@ -122,7 +172,8 @@ pub fn script_by_digest(sha: Str, keys: [Bytes], args: [Bytes]) -> RdScriptCall
 //     println("${rdscript.cache().fallbacks}")
 // ```
 pub fn cache() -> RdScriptCache
-    todo("redis-nv.rdscript.cache")
+    var known: [Str] = []
+    RdScriptCache { known: known, fallbacks: 0 }
 
 // True when this cache has seen the server accept this digest.
 //
@@ -131,11 +182,16 @@ pub fn cache() -> RdScriptCache
 // `EVAL` carries the body and populates the server's cache as a side
 // effect, which is one round trip rather than two.
 pub fn is_known(c: RdScriptCache, sha: Str) -> Bool
-    todo("redis-nv.rdscript.is_known")
+    list.contains(c.known, sha)
 
 // Record that the server accepted a digest.
 pub fn remember(c: RdScriptCache, sha: Str) -> RdScriptCache
-    todo("redis-nv.rdscript.remember")
+    // A copy: the cache the caller passed in is a value it still
+    // holds, and this answers the next one.
+    var known = list.clone(c.known)
+    if not list.contains(known, sha)
+        known = list.push(known, str.clone(sha))
+    RdScriptCache { known: known, fallbacks: c.fallbacks }
 
 // Record that a digest was not known to the server, and that a
 // fallback happened.
@@ -144,12 +200,21 @@ pub fn remember(c: RdScriptCache, sha: Str) -> RdScriptCache
 // `NOSCRIPT` once will answer it again until something sends the
 // body.
 pub fn forget(c: RdScriptCache, sha: Str) -> RdScriptCache
-    todo("redis-nv.rdscript.forget")
+    var known: [Str] = []
+    for s in c.known
+        if s != sha
+            known = list.push(known, str.clone(s))
+    RdScriptCache { known: known, fallbacks: c.fallbacks + 1 }
 
 // Empty the cache — what a client does when it reconnects, because
 // the server it reconnected to may not be the one it was talking to.
 pub fn invalidate(c: RdScriptCache) -> RdScriptCache
-    todo("redis-nv.rdscript.invalidate")
+    // `fallbacks` SURVIVES the empty, and that is the point of it: a
+    // number that resets on every reconnect says nothing about a
+    // server that keeps restarting, and the reconnect is exactly when
+    // the interesting fallbacks are about to happen.
+    var known: [Str] = []
+    RdScriptCache { known: known, fallbacks: c.fallbacks }
 
 // ── the commands ─────────────────────────────────────────────────────
 
@@ -163,12 +228,17 @@ pub fn invalidate(c: RdScriptCache) -> RdScriptCache
 //     println(rdcmd.name_of(rdscript.evalsha(rdscript.script("return 1", [], []))))
 // ```
 pub fn evalsha(call: RdScriptCall) -> rdcmd.RdCommand
-    todo("redis-nv.rdscript.evalsha")
+    counted_command("EVALSHA", bytes.from_str(call.sha), call.keys, call.args)
 
 // `EVAL <body> <numkeys> …` — the fallback, which also populates the
 // server's cache.
 pub fn eval(call: RdScriptCall) -> Result<rdcmd.RdCommand, rderror.RdFault>
-    todo("redis-nv.rdscript.eval")
+    // A call built by `script_by_digest` has no body to send, and
+    // `EVAL` with an empty script is a `RdBadCommand` here rather than
+    // a server error later — see `script_by_digest`.
+    if str.is_empty(call.body)
+        return Err(rderror.RdBadCommand(detail: "EVAL needs the script body, and this call was built from a digest alone"))
+    Ok(counted_command("EVAL", bytes.from_str(call.body), call.keys, call.args))
 
 // `EVALSHA_RO` or `EVAL_RO` — the read-only forms, which a replica
 // will run and which a script that writes is refused for.
@@ -179,7 +249,11 @@ pub fn eval(call: RdScriptCall) -> Result<rdcmd.RdCommand, rderror.RdFault>
 // to say which scripts may go there.
 pub fn eval_readonly(call: RdScriptCall,
                      by_digest: Bool) -> Result<rdcmd.RdCommand, rderror.RdFault>
-    todo("redis-nv.rdscript.eval_readonly")
+    if by_digest
+        return Ok(counted_command("EVALSHA_RO", bytes.from_str(call.sha), call.keys, call.args))
+    if str.is_empty(call.body)
+        return Err(rderror.RdBadCommand(detail: "EVAL_RO needs the script body, and this call was built from a digest alone"))
+    Ok(counted_command("EVAL_RO", bytes.from_str(call.body), call.keys, call.args))
 
 // `SCRIPT LOAD` — cache a script without running it.
 //
@@ -187,15 +261,22 @@ pub fn eval_readonly(call: RdScriptCall,
 // the right call in one case: a client that wants to fail at STARTUP
 // if its scripts are malformed rather than on the first request.
 pub fn script_load(body: Str) -> rdcmd.RdCommand
-    todo("redis-nv.rdscript.script_load")
+    rdcmd.command_text(["SCRIPT", "LOAD", body], [], "")
 
 // `SCRIPT EXISTS` — which of these digests the server has.
 pub fn script_exists(shas: [Str]) -> rdcmd.RdCommand
-    todo("redis-nv.rdscript.script_exists")
+    // Not a keyed command: a digest names a script, not a slot, and
+    // `EVALSHA`'s own routing comes from the keys the script declares.
+    var words: [Str] = ["SCRIPT", "EXISTS"]
+    list.append(words, list.map(shas, s => str.clone(s)))
+    rdcmd.command_text(words, [], "")
 
 // `SCRIPT FLUSH` — empty the server's cache.
 pub fn script_flush(asynchronous: Bool) -> rdcmd.RdCommand
-    todo("redis-nv.rdscript.script_flush")
+    if asynchronous
+        rdcmd.command_text(["SCRIPT", "FLUSH", "ASYNC"], [], "")
+    else
+        rdcmd.command_text(["SCRIPT", "FLUSH"], [], "")
 
 // ── functions ────────────────────────────────────────────────────────
 
@@ -207,12 +288,18 @@ pub fn script_flush(asynchronous: Bool) -> rdcmd.RdCommand
 // identical, which is why this sits beside `eval` rather than in a
 // module of its own.
 pub fn fcall(name: Str, keys: [Bytes], args: [Bytes]) -> rdcmd.RdCommand
-    todo("redis-nv.rdscript.fcall")
+    counted_command("FCALL", bytes.from_str(name), keys, args)
 
 // `FCALL_RO` — the read-only form.
 pub fn fcall_readonly(name: Str, keys: [Bytes], args: [Bytes]) -> rdcmd.RdCommand
-    todo("redis-nv.rdscript.fcall_readonly")
+    counted_command("FCALL_RO", bytes.from_str(name), keys, args)
 
 // `FUNCTION LOAD` — install a library.
 pub fn function_load(code: Str, replace: Bool) -> rdcmd.RdCommand
-    todo("redis-nv.rdscript.function_load")
+    // `REPLACE` sits between the subcommand and the library, which is
+    // the one place in Redis where an option goes before the payload
+    // it applies to.
+    if replace
+        rdcmd.command_text(["FUNCTION", "LOAD", "REPLACE", code], [], "")
+    else
+        rdcmd.command_text(["FUNCTION", "LOAD", code], [], "")

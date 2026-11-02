@@ -2,10 +2,6 @@
 // hash-tag rule at its edges, and the two redirections that are not
 // the same.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: redis-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE CRC VECTOR IS THE ONE EVERY CRC IMPLEMENTATION PUBLISHES.
 // CRC-16/XMODEM over the nine bytes "123456789" is 0x31C3.  CCITT-FALSE
 // over the same input is 0x29B1 — the same polynomial with a different
@@ -84,11 +80,20 @@ fn test_the_hash_tag_rule_at_its_three_edges() [io]
     test.case("an unclosed brace means the whole key")
     test.assert(bytes.to_str(rdcluster.hash_tag(bytes.from_str("foo{bar"))) == "foo{bar")
 
-    test.case("and the empty-braces case takes the tag from the SECOND pair")
-    // `foo{}{bar}` — the first pair is empty, so the rule keeps
-    // looking and the tag is `bar`.  The shape "anything between
-    // braces" gets wrong.
-    test.assert(bytes.to_str(rdcluster.hash_tag(bytes.from_str("foo{}{bar}"))) == "bar")
+    test.case("an empty FIRST pair means the whole key, even with a second pair after it")
+    // `foo{}{bar}` — the cluster specification stops at the first
+    // `{`/`}` match whether or not it is empty, so a key of this shape
+    // hashes whole.  A client that keeps looking hashes `bar` and
+    // groups this key with `bar`, which the cluster refuses as
+    // CROSSSLOT.
+    test.assert(bytes.to_str(rdcluster.hash_tag(bytes.from_str("foo{}{bar}"))) == "foo{}{bar}")
+
+    test.case("and its slot is the whole key's CRC, not the second pair's")
+    test.assert(rdcluster.key_slot(bytes.from_str("foo{}{bar}")) == 8363)
+    test.assert(rdcluster.key_slot(bytes.from_str("bar")) == 5061)
+
+    test.case("a non-empty first pair is the tag, and a second pair is never read")
+    test.assert(bytes.to_str(rdcluster.hash_tag(bytes.from_str("foo{bar}{zap}"))) == "bar")
 
 @test
 fn test_a_multi_key_command_must_stay_in_one_slot() [io]
@@ -109,8 +114,8 @@ fn test_a_multi_key_command_must_stay_in_one_slot() [io]
                                                 bytes.from_str("{u}:b")])))
 
     test.case("and two without are not")
-    test.assert(rdcluster.same_slot(rdcmd.mget([bytes.from_str("a"),
-                                                bytes.from_str("b")])) == false)
+    test.assert(not rdcluster.same_slot(rdcmd.mget([bytes.from_str("a"),
+                                                    bytes.from_str("b")])))
 
 @test
 fn test_moved_and_ask_are_different_instructions() [io]
@@ -122,11 +127,11 @@ fn test_moved_and_ask_are_different_instructions() [io]
 
     test.case("a MOVED updates the map and needs no ASKING")
     test.assert(rdcluster.updates_map(moved))
-    test.assert(rdcluster.needs_asking(moved) == false)
+    test.assert(not rdcluster.needs_asking(moved))
 
     test.case("an ASK needs an ASKING and does NOT update the map")
     test.assert(rdcluster.needs_asking(ask))
-    test.assert(rdcluster.updates_map(ask) == false)
+    test.assert(not rdcluster.updates_map(ask))
 
     test.case("so the two answers differ in both directions")
     test.assert(rdcluster.updates_map(moved) != rdcluster.updates_map(ask))
@@ -134,8 +139,8 @@ fn test_moved_and_ask_are_different_instructions() [io]
 
     test.case("and something that is not a redirection is neither")
     let none = rdcluster.redirect_of(rderror.RdWrongType(command: "GET"))
-    test.assert(rdcluster.updates_map(none) == false)
-    test.assert(rdcluster.needs_asking(none) == false)
+    test.assert(not rdcluster.updates_map(none))
+    test.assert(not rdcluster.needs_asking(none))
 
 @test
 fn test_a_fresh_map_knows_nothing_and_that_is_not_an_error() [io]

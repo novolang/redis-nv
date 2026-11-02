@@ -2,8 +2,6 @@
 // RESP3, and the read loop that routes a push before it looks for a
 // reply.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[net]` AND NOT `[io, net]`.  `std.net`'s free functions —
 // `net.connect`, `net.send_bytes`, `net.recv_bytes`, `net.close` —
 // declare `[net]` alone, so a client built on them costs `[net]`.
@@ -47,19 +45,49 @@
 // that links the driver.  Redis has no in-band TLS negotiation at all
 // — the port is either TLS or it is not — so the hook is simpler
 // here: the caller's transport is used from the first byte.
+//
+// THE HANDLE IS `std.net`'s `Sock`, which is the one place this
+// module's declared interface had to change: it was written over an
+// `Int` handle, and a `Sock` is an opaque boxed descriptor with NO
+// conversion to or from an `Int` — `net.send_bytes` refuses an `Int`
+// at the type check and `net.sock_fd` reads one direction only.  An
+// `Int` handle cannot be implemented against any socket this language
+// exposes, so the four places that named `Int` name `Sock` and the
+// three transport slots carry `[net]`, which a stored function that
+// performs socket I/O must declare (E3004).  Nothing else about the
+// interface moved; a caller that never wrote its own transport sees
+// no difference, because every call site already declared `[net]`.
+//
+// TWO FUNCTIONS ARE ADDED, and both are reported in this package's
+// CHANGELOG rather than slipped in.
+//
+// `options_for` first, because the declared interface could not name a
+// server: see its own doc comment.
+//
+// `read_frame`, and `rdpubsub` is why.  The declared
+// interface had no way to read a PUSH, which is the only kind of frame
+// a subscribed connection receives: `read_reply` reads past pushes by
+// design and answers the frame that belongs to a command, so a
+// subscriber calling it waits for a reply that is never coming and
+// loses the messages it read on the way.  `read_frame` is the
+// frame-level read `pump` is built on, and it is addition rather than
+// change — every function that was declared is still here, still with
+// the signature it was declared with.
 
 use rdcmd
 use rderror
 use rdresp
+use std.net
+use std.time
 
 // How bytes get to the server and back.
 //
 // The seam TLS goes through.  The functions are NAMED FUNCTIONS and
 // not lambdas, which is the shape the rest of the grid uses.
 pub struct RdTransport
-    send: fn(Int, Bytes) -> ?rderror.RdFault
-    recv: fn(Int, Int) -> Result<Bytes, rderror.RdFault>
-    close: fn(Int) -> ?rderror.RdFault
+    send: fn(net.Sock, Bytes) -> ?rderror.RdFault [net]
+    recv: fn(net.Sock, Int) -> Result<Bytes, rderror.RdFault> [net]
+    close: fn(net.Sock) -> ?rderror.RdFault [net]
 
 // Where and as whom to connect.
 pub struct RdConnectOptions
@@ -89,7 +117,9 @@ pub struct RdConnectOptions
 
 // An open connection.
 pub struct RdConn
-    handle: Int
+    // The socket the transport sends through.  A `Sock` and not an
+    // `Int` — see the module comment.
+    handle: net.Sock
     transport: RdTransport
     options: RdConnectOptions
     // What the `HELLO` settled on.
@@ -122,17 +152,44 @@ pub struct RdRepliedMany
 
 // ── transports and options ───────────────────────────────────────────
 
+// The write half of the plaintext transport.
+fn net_send(sock: net.Sock, data: Bytes) -> ?rderror.RdFault [net]
+    if net.send_bytes(sock, data)
+        return None
+    Some(rderror.RdConnectionLost(during: "the write"))
+
+// The read half.
+//
+// A socket read is not a frame and this does not pretend it is: it
+// answers whatever the kernel had, and the read loop frames it — see
+// the module comment.  `None` is a deadline, a close and an error
+// ALIKE, and telling them apart is what `net.recv_would_block` is
+// for: a would-block is the deadline and anything else is a
+// connection that went away.
+fn net_recv(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    match net.recv_bytes(sock, max_bytes)
+        Some(b) => Ok(b)
+        None    =>
+            if net.recv_would_block()
+                Err(rderror.RdTimedOut(operation: "read", ms: 0))
+            else
+                Err(rderror.RdConnectionLost(during: "the read"))
+
+fn net_close(sock: net.Sock) -> ?rderror.RdFault [net]
+    net.close(sock)
+    None
+
 // The plaintext transport over `std.net`.
 //
 // ```novo
 // use rdclient
 //
-// fn main() [io]
+// fn main() [io, net]
 //     let t = rdclient.plain_transport()
 //     println("ready")
 // ```
-pub fn plain_transport() -> RdTransport
-    todo("redis-nv.rdclient.plain_transport")
+pub fn plain_transport() -> RdTransport [net]
+    RdTransport { send: net_send, recv: net_recv, close: net_close }
 
 // Sensible options for a local server: 127.0.0.1, port 6379, database
 // 0, RESP3 wanted, a 512-megabyte frame ceiling and a five-second
@@ -145,7 +202,195 @@ pub fn plain_transport() -> RdTransport
 //     println("${rdclient.default_options().port}")
 // ```
 pub fn default_options() -> RdConnectOptions
-    todo("redis-nv.rdclient.default_options")
+    RdConnectOptions { host: "127.0.0.1", port: 6379, user: "", password: "", database: 0,
+                     want_resp3: true, client_name: "",
+                     // 512 megabytes, the largest a Redis value can be.
+                     max_frame_bytes: 536870912,
+                     connect_timeout_ms: 5000, read_timeout_ms: 5000 }
+
+// Options for a server somewhere else.
+//
+// THE SECOND PLACE THE DECLARED INTERFACE HAD A GAP, and this one a
+// consumer meets on its first line: `default_options` hard-codes
+// 127.0.0.1:6379, `RdConnectOptions` cannot be built from outside this
+// module, and nothing answered a copy with a field changed — so the
+// only server any caller could reach was a local one on the default
+// port, and there was no way to send a password at all.  A Redis
+// client that cannot be pointed at a server is not a client.
+//
+// Six of the ten fields, and NOT the other four.  These are the ones
+// that decide where, as whom, and for how long; `want_resp3`, the
+// frame ceiling, the connect deadline and the client name stay where
+// `default_options` puts them, and a caller who needs those needs a
+// shape this package does not have yet — see the CHANGELOG's `Known`.
+// `read_timeout_ms` is here rather than with them because it is the
+// number the module comment calls the trap: it is what decides whether
+// a blocking command survives its own wait.
+//
+// ```novo
+// use rdclient
+//
+// fn main() [io]
+//     let o = rdclient.options_for("db.internal", 6380, "", "", 0, 2000)
+//     println("${o.host}:${o.port}")
+// ```
+pub fn options_for(host: Str, port: Int, user: Str, password: Str, database: Int,
+                   read_timeout_ms: Int) -> RdConnectOptions
+    let base = default_options()
+    RdConnectOptions { host: str.clone(host), port: port, user: str.clone(user),
+                     password: str.clone(password), database: database,
+                     want_resp3: base.want_resp3, client_name: base.client_name,
+                     max_frame_bytes: base.max_frame_bytes,
+                     connect_timeout_ms: base.connect_timeout_ms,
+                     read_timeout_ms: read_timeout_ms }
+
+// ── the connection value ─────────────────────────────────────────────
+
+// The connection with its mutable parts replaced.
+//
+// A `RdConn`'s fields are not `var`, so every step of the read loop
+// answers a new value rather than writing one — which is what makes a
+// half-read connection a value the caller holds and not a shared
+// socket somebody else can advance.
+fn remade(c: RdConn, inbox: Bytes, pushes: [rdresp.RdFrame], broken: Bool) -> RdConn
+    RdConn { handle: c.handle, transport: c.transport, options: c.options, protocol: c.protocol,
+           server_version: c.server_version, inbox: inbox, pushes: pushes, broken: broken }
+
+// The common case: a new inbox and push queue, everything else as it
+// was.
+fn reframed(c: RdConn, inbox: Bytes, pushes: [rdresp.RdFrame]) -> RdConn
+    remade(c, inbox, pushes, c.broken)
+
+// The connection with `more` on the end of what was already read.
+fn appended(c: RdConn, more: Bytes) -> RdConn
+    reframed(c, bytes.concat([c.inbox, more]), c.pushes)
+
+// The connection with one more push queued.
+fn push_queued(c: RdConn, f: rdresp.RdFrame) -> RdConn
+    var pushes = list.clone(c.pushes)
+    pushes = list.push(pushes, f)
+    reframed(c, c.inbox, pushes)
+
+// The transport's read, one call out of the match that reads it.
+//
+// THE MATCH IS WHAT HAS TO MOVE, NOT THE BINDING.  A `match` whose
+// subject is a call through a fn-typed struct field, and whose arms
+// rebuild the answer, leaks one cell per call on the 0.20.2 toolchain
+// — binding the field first and binding the answer first are both
+// measured not to help — so the call goes through this helper, whose
+// tail hands the answer back whole, and the caller matches a Result it
+// owns.  Fixed in 0.20.3, still reproduced here on 0.20.2 by the edge
+// suite, whose exchanges are the first tests to drive a socket.
+fn read_over(t: RdTransport, sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    let recv = t.recv
+    recv(sock, max_bytes)
+
+// The transport's write, the same way and for the same filing.
+fn sent_over(t: RdTransport, sock: net.Sock, data: Bytes) -> ?rderror.RdFault [net]
+    let send = t.send
+    send(sock, data)
+
+// One whole frame, blocking on the socket until one arrives.
+//
+// THE READ LOOP'S INNER STEP, and the reason `rdresp.frame_length` is
+// public: a socket read is not a frame, so the loop asks whether the
+// inbox holds one and reads again when it does not.
+//
+// `budget_ms` is a TOTAL for this call and not a per-read deadline.  A
+// bulk string arriving in ten pieces gets one allowance and not ten,
+// which is the difference between a client that times out when it
+// should and one that never does.  Zero or less means the socket's own
+// deadline is the only bound, which is what a blocking command wants.
+fn read_one(c: RdConn, budget_ms: Int) -> Result<RdReplied, rderror.RdFault> [net, time]
+    // The wait is the budget when there is one and the socket's own
+    // deadline otherwise — set for this call and put back after it, so
+    // a short budget does not linger on a connection that outlives it.
+    let socket_ms = c.options.read_timeout_ms
+    let allowance = if budget_ms < 1
+        socket_ms
+    else
+        budget_ms
+    var timed = false
+    if allowance != socket_ms
+        timed = true
+        let _ = net.set_recv_timeout(c.handle, allowance)
+    let answer = read_within(c, time.ticks(), budget_ms)
+    if timed
+        let _ = net.set_recv_timeout(c.handle, socket_ms)
+    answer
+
+// The loop `read_one` is: read until the inbox holds a whole frame.
+fn read_within(c: RdConn, started: Int,
+               budget_ms: Int) -> Result<RdReplied, rderror.RdFault> [net, time]
+    var conn = c
+    loop
+        let size = rdresp.frame_length(conn.inbox, 0, conn.options.max_frame_bytes)!
+        match size
+            Some(_) =>
+                let d = rdresp.decode(conn.inbox, 0, conn.options.max_frame_bytes)!
+                let rest = bytes.slice(conn.inbox, d.bytes, bytes.len(conn.inbox))
+                return Ok(RdReplied { conn: reframed(conn, rest, conn.pushes), reply: d.frame })
+            None    =>
+                match read_over(conn.transport, conn.handle, 65536)
+                    Err(f)   =>
+                        // A deadline with budget left belongs to one
+                        // read and not to this call.
+                        if rderror.is_retryable(f) and budget_ms > 0 and time.since(started) < budget_ms
+                            continue
+                        return Err(f)
+                    Ok(more) =>
+                        conn = appended(conn, more)
+
+// Read until a NON-push frame arrives, queueing every push on the way.
+//
+// THE FUNCTION THE MODULE COMMENT IS ABOUT.  A push that arrived
+// between a command and its reply is somebody else's message, and a
+// client that answered the command with it left every later reply off
+// by one.
+fn read_reply_frame(c: RdConn, budget_ms: Int) -> Result<RdReplied, rderror.RdFault> [net, time]
+    var conn = c
+    loop
+        let got = read_one(conn, budget_ms)!
+        if not rdresp.is_push(got.reply)
+            return Ok(RdReplied { conn: got.conn, reply: got.reply })
+        conn = push_queued(got.conn, got.reply)
+
+// Send without reading: the half `call` is built on and the half a
+// caller building its own batching needs.
+fn send_command(c: RdConn, cmd: rdcmd.RdCommand) -> Result<RdConn, rderror.RdFault> [net]
+    let out = rdcmd.encode(cmd)!
+    match sent_over(c.transport, c.handle, out)
+        Some(f) => Err(f)
+        None    => Ok(c)
+
+// Send one command, read one reply and turn an error reply into a
+// fault.
+fn call_command(c: RdConn, cmd: rdcmd.RdCommand) -> Result<RdReplied, rderror.RdFault> [net, time]
+    let sent = send_command(c, cmd)!
+    let got = read_reply_frame(sent, 0)!
+    match rdresp.as_fault(got.reply)
+        Some(f) => Err(f)
+        None    => Ok(got)
+
+// The text of the frame at `i` of a list, or empty.
+fn text_at(frames: [rdresp.RdFrame], i: Int) -> Str
+    let Ok(found) = rdresp.as_text(list.get(frames, i, rdresp.RdNull)) else return ""
+    let Some(v) = found else return ""
+    str.clone(v)
+
+// The server's version out of a `HELLO` reply, or empty.
+//
+// `HELLO` answers a map whose `version` field is the number a report
+// wants; a server that answered anything else answers empty rather
+// than guessing.
+fn version_of(f: rdresp.RdFrame) -> Str
+    let Ok(pairs) = rdresp.as_pairs(f) else return ""
+    var i = 0
+    while i < list.len(pairs.keys)
+        if text_at(pairs.keys, i) == "version"
+            return text_at(pairs.values, i)
+        i += 1
+    ""
 
 // ── connecting ───────────────────────────────────────────────────────
 
@@ -163,11 +408,67 @@ pub fn default_options() -> RdConnectOptions
 //         Err(_) => println("could not connect")
 // ```
 pub fn connect(o: RdConnectOptions, t: RdTransport) -> Result<RdConn, rderror.RdFault> [net, time]
-    todo("redis-nv.rdclient.connect")
+    let Some(sock) = net.connect_timeout(o.host, o.port, o.connect_timeout_ms) else
+        return Err(rderror.RdConnectFailed(host: o.host, port: o.port,
+                                           detail: "the socket could not be opened"))
+    // The read deadline is a socket option, and this is where the
+    // connection's own one is set: every later read that is not
+    // `blocking_call` waits exactly this long.  A failure to set it is
+    // answered by the first read rather than here.
+    let _ = net.set_recv_timeout(sock, o.read_timeout_ms)
+    var none: [rdresp.RdFrame] = []
+    var c = RdConn { handle: sock, transport: t, options: o, protocol: rdresp.RdResp2,
+                   server_version: "", inbox: bytes.zeros(0), pushes: none, broken: false }
+
+    // A server that does not know `HELLO` answers an error, and that
+    // is the discovery of a RESP2 server rather than a failure — see
+    // the module comment.  A refusal to authenticate is a failure.
+    var authenticated = false
+    if o.want_resp3
+        let sent = send_command(c, rdcmd.hello(3, o.user, o.password, o.client_name))!
+        let got = read_reply_frame(sent, 0)!
+        match rdresp.as_fault(got.reply)
+            Some(f) =>
+                match f
+                    rderror.RdNotAuthenticated(_, _) =>
+                        return Err(f)
+                    _                                =>
+                        c = got.conn
+            None    =>
+                c = remade(got.conn, got.conn.inbox, got.conn.pushes, false)
+                c = settled(c, got.reply)
+                authenticated = true
+
+    // `HELLO` carries `AUTH` when there are credentials and there is
+    // nothing else to carry them, so a RESP2 server needs the `AUTH`
+    // the handshake never sent.
+    let named = not str.is_empty(o.user) or not str.is_empty(o.password)
+    if not authenticated and named
+        c = checked(c, rdcmd.auth(o.user, o.password))!
+
+    if o.database != 0
+        c = checked(c, rdcmd.select_db(o.database))!
+
+    Ok(c)
+
+// The connection with the protocol and version the `HELLO` reply
+// settled on.
+fn settled(c: RdConn, reply: rdresp.RdFrame) -> RdConn
+    let v = version_of(reply)
+    RdConn { handle: c.handle, transport: c.transport, options: c.options, protocol: rdresp.RdResp3,
+           server_version: v, inbox: c.inbox, pushes: c.pushes, broken: c.broken }
+
+// One command, sent and read, with an error reply refused.
+//
+// The shape `AUTH` and `SELECT` both have: `call` plus "and carry on
+// only if the server said yes".
+fn checked(c: RdConn, cmd: rdcmd.RdCommand) -> Result<RdConn, rderror.RdFault> [net, time]
+    let got = call_command(c, cmd)!
+    Ok(got.conn)
 
 // Close the connection.
 pub fn close(c: RdConn) -> ?rderror.RdFault [net]
-    todo("redis-nv.rdclient.close")
+    c.transport.close(c.handle)
 
 // Which protocol the connection settled on.
 //
@@ -175,7 +476,7 @@ pub fn close(c: RdConn) -> ?rderror.RdFault [net]
 // this rather than assuming, although `rdresp.as_pairs` is what
 // removes the need in that particular case.
 pub fn protocol_of(c: RdConn) -> rdresp.RdProtocol
-    todo("redis-nv.rdclient.protocol_of")
+    c.protocol
 
 // ── commands ─────────────────────────────────────────────────────────
 
@@ -200,7 +501,7 @@ pub fn protocol_of(c: RdConn) -> rdresp.RdProtocol
 //                 Err(_) => println("failed")
 // ```
 pub fn call(c: RdConn, cmd: rdcmd.RdCommand) -> Result<RdReplied, rderror.RdFault> [net, time]
-    todo("redis-nv.rdclient.call")
+    call_command(c, cmd)
 
 // Send several commands in ONE write and read all their replies.
 //
@@ -225,7 +526,24 @@ pub fn call(c: RdConn, cmd: rdcmd.RdCommand) -> Result<RdReplied, rderror.RdFaul
 // ```
 pub fn pipeline(c: RdConn,
                 cmds: [rdcmd.RdCommand]) -> Result<RdRepliedMany, rderror.RdFault> [net, time]
-    todo("redis-nv.rdclient.pipeline")
+    // ONE write for the whole batch, which is the point — see the
+    // module comment.  A batch that cannot even be encoded or written
+    // answers a fault, and from then on every command is answered in
+    // its own slot: an error reply is a frame like any other here, and
+    // turning it into a fault would end a batch Redis has already run.
+    let batch = rdcmd.encode_pipeline(cmds)!
+    match sent_over(c.transport, c.handle, batch)
+        Some(f) => Err(f)
+        None    =>
+            var conn = c
+            var replies: [rdresp.RdFrame] = []
+            var i = 0
+            while i < list.len(cmds)
+                let got = read_reply_frame(conn, 0)!
+                conn = got.conn
+                replies = list.push(replies, got.reply)
+                i += 1
+            Ok(RdRepliedMany { conn: conn, replies: replies })
 
 // Send a command whose own timeout may exceed the socket's, and wait
 // for it properly.
@@ -256,7 +574,31 @@ pub fn pipeline(c: RdConn,
 // ```
 pub fn blocking_call(c: RdConn, cmd: rdcmd.RdCommand,
                      command_timeout_ms: Int) -> Result<RdReplied, rderror.RdFault> [net, time]
-    todo("redis-nv.rdclient.blocking_call")
+    // THE ARITHMETIC IS THE FUNCTION — see the module comment.  The
+    // socket's deadline goes ABOVE the command's, because the command
+    // is going to hold the connection for its whole timeout and the
+    // client must not decide the connection died first.  A command
+    // that waits forever takes the deadline off altogether: a socket
+    // timeout of zero is no timeout.
+    let socket_ms = c.options.read_timeout_ms
+    let allowance = if command_timeout_ms < 1
+        0
+    else
+        command_timeout_ms + socket_ms
+    let _ = net.set_recv_timeout(c.handle, allowance)
+    let sent = send_command(c, cmd)
+    let answer = match sent
+        Err(f)    => Err(f)
+        Ok(ready) =>
+            let got = read_reply_frame(ready, 0)
+            let replied = got!
+            match rdresp.as_fault(replied.reply)
+                Some(f) => Err(f)
+                None    => Ok(replied)
+    // Put back on the way out, whatever happened: a connection whose
+    // deadline stayed at zero would hang the next ordinary call.
+    let _ = net.set_recv_timeout(c.handle, socket_ms)
+    answer
 
 // Send a command and do NOT read its reply.
 //
@@ -266,11 +608,45 @@ pub fn blocking_call(c: RdConn, cmd: rdcmd.RdCommand,
 // with a pending write that is never read is one whose next reply
 // belongs to the previous command.
 pub fn send(c: RdConn, cmd: rdcmd.RdCommand) -> Result<RdConn, rderror.RdFault> [net]
-    todo("redis-nv.rdclient.send")
+    send_command(c, cmd)
 
 // Read one reply, routing pushes.
 pub fn read_reply(c: RdConn) -> Result<RdReplied, rderror.RdFault> [net, time]
-    todo("redis-nv.rdclient.read_reply")
+    read_reply_frame(c, 0)
+
+// Read ONE frame, push or not — the wrong function for a command and
+// the right one for a subscription.
+//
+// `read_reply` answers the frame that belongs to a command and queues
+// every push on the way, which is exactly backwards for a connection
+// whose traffic IS the pushes: a subscriber would block until the
+// deadline waiting for a reply that is not coming, and the messages it
+// did read would be in a connection it never gets back.  So the frame
+// comes back as it arrived, push or array or error, and `rdpubsub`'s
+// `of_push` is what knows which is which.
+//
+// `timeout_ms` of zero or less is the connection's own read deadline;
+// a positive one bounds THIS call alone, whatever the caller's next
+// call wants.  A deadline that passed is `RdTimedOut` rather than an
+// empty answer, because a caller pumping a subscription has to be able
+// to tell "nothing yet" from "here is a frame" — and it is the caller
+// that decides which of those is an error, because for a subscriber
+// neither is.
+//
+// ```novo
+// use rdclient
+// use rdresp
+//
+// fn main() [io, net, time]
+//     match rdclient.connect(rdclient.default_options(), rdclient.plain_transport())
+//         Err(_) => println("no")
+//         Ok(c)  =>
+//             match rdclient.read_frame(c, 100)
+//                 Ok(got) => println(rdresp.type_name(got.reply))
+//                 Err(_) => println("the deadline, or the connection")
+// ```
+pub fn read_frame(c: RdConn, timeout_ms: Int) -> Result<RdReplied, rderror.RdFault> [net, time]
+    read_one(c, timeout_ms)
 
 // ── what arrived on its own ──────────────────────────────────────────
 
@@ -296,4 +672,5 @@ pub struct RdPushes
 
 // Take the queued pushes, leaving the queue empty.
 pub fn take_pushes(c: RdConn) -> RdPushes
-    todo("redis-nv.rdclient.take_pushes")
+    var none: [rdresp.RdFrame] = []
+    RdPushes { conn: reframed(c, c.inbox, none), pushes: c.pushes }

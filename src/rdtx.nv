@@ -1,7 +1,5 @@
 // rdtx.nv — `MULTI`/`EXEC`, and the two things it is not.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A REDIS TRANSACTION IS NOT WHAT A SQL TRANSACTION IS, and the
 // difference is the reason this module has a comment rather than four
 // thin wrappers.  Two properties a caller will assume and should not:
@@ -85,6 +83,49 @@ pub struct RdExecuted
     conn: rdclient.RdConn
     outcome: RdExecOutcome
 
+// ── building blocks ──────────────────────────────────────────────────
+
+// `NAME` then every one of `keys`, with the positions that say where
+// the keys are.
+//
+// The key bytes are copied in, because the command outlives the call
+// that built it and a key the caller still owns is not this value's to
+// keep.
+fn keyed(name: Str, keys: [Bytes]) -> rdcmd.RdCommand
+    var args: [Bytes] = [bytes.from_str(name)]
+    var positions: [Int] = []
+    for i in 0..list.len(keys)
+        args = list.push(args, bytes.clone(list.get(keys, i, bytes.zeros(0))))
+        positions = list.push(positions, 1 + i)
+    rdcmd.command(args, positions, "")
+
+// THE ONE VALUE A TRANSACTION DOES NOT COPY ON THE WAY IN: a queued
+// command, because `rdcmd.RdCommand` cannot be built from outside its
+// own module and no copy of one can be made here.  It costs nothing
+// today — a command is immutable once built and the caller that built
+// one has nothing to do with it afterwards — and it is written down
+// because the pattern everywhere else in this file is a copy per
+// value, and a reader is owed the reason for the exception.
+
+// No replies at all: what an outcome that did not run has to loop over.
+//
+// A named empty list rather than a literal built inside a match arm,
+// because a list built in an arm is built whether or not that arm is
+// the one that runs.
+fn no_replies() -> [rdresp.RdFrame]
+    var none: [rdresp.RdFrame] = []
+    none
+
+// The position of the first refused command, or `-1` when every one of
+// them queued.
+fn first_fault(faults: [?rderror.RdFault]) -> Int
+    var i = 0
+    for f in faults
+        if f != None
+            return i
+        i += 1
+    -1
+
 // ── watching ─────────────────────────────────────────────────────────
 
 // Begin, watching nothing.
@@ -100,7 +141,7 @@ pub struct RdExecuted
 //         Ok(c)  => println("${list.len(rdtx.transaction(c).queued)}")
 // ```
 pub fn transaction(c: rdclient.RdConn) -> RdTransaction
-    todo("redis-nv.rdtx.transaction")
+    RdTransaction { conn: c, queued: [], queue_faults: [], watching: [], open: false }
 
 // `WATCH` these keys.
 //
@@ -108,7 +149,15 @@ pub fn transaction(c: rdclient.RdConn) -> RdTransaction
 // caller that watched after reading has watched a value it already
 // has, which detects nothing.
 pub fn watch(t: RdTransaction, keys: [Bytes]) -> Result<RdTransaction, rderror.RdFault> [net, time]
-    todo("redis-nv.rdtx.watch")
+    // The reply is `+OK` or an error, and `call` is what turns an
+    // error reply into a fault — including the server's own refusal of
+    // `WATCH` inside a `MULTI`, which is not ours to re-word.
+    let got = rdclient.call(t.conn, keyed("WATCH", keys))!
+    var watching = list.clone(t.watching)
+    list.append(watching,
+        list.map(list.range(0, list.len(keys)), i => bytes.clone(list.get(keys, i, bytes.zeros(0)))))
+    Ok(RdTransaction { conn: got.conn, queued: t.queued, queue_faults: t.queue_faults,
+                     watching: watching, open: t.open })
 
 // `UNWATCH` — stop watching everything, without running anything.
 //
@@ -117,20 +166,26 @@ pub fn watch(t: RdTransaction, keys: [Bytes]) -> Result<RdTransaction, rderror.R
 // `EXEC` or `DISCARD` on that connection, which for a pooled
 // connection is somebody else's transaction.
 pub fn unwatch(t: RdTransaction) -> Result<RdTransaction, rderror.RdFault> [net, time]
-    todo("redis-nv.rdtx.unwatch")
+    let got = rdclient.call(t.conn, rdcmd.command_text(["UNWATCH"], [], ""))!
+    Ok(RdTransaction { conn: got.conn, queued: t.queued, queue_faults: t.queue_faults,
+                     watching: [], open: t.open })
 
 // The keys currently watched.
 //
 // Published because a retry loop has to re-`WATCH` and the list is
 // what it re-watches — see the module comment.
 pub fn watching(t: RdTransaction) -> [Bytes]
-    todo("redis-nv.rdtx.watching")
+    // A copy: the answer is a list the caller may write, and the
+    // transaction it came from is still the caller's.
+    t.watching[:]
 
 // ── queueing ─────────────────────────────────────────────────────────
 
 // Send `MULTI`.
 pub fn multi(t: RdTransaction) -> Result<RdTransaction, rderror.RdFault> [net, time]
-    todo("redis-nv.rdtx.multi")
+    let got = rdclient.call(t.conn, rdcmd.command_text(["MULTI"], [], ""))!
+    Ok(RdTransaction { conn: got.conn, queued: t.queued, queue_faults: t.queue_faults,
+                     watching: t.watching, open: true })
 
 // Queue one command, reading the `QUEUED` reply.
 //
@@ -158,7 +213,19 @@ pub fn multi(t: RdTransaction) -> Result<RdTransaction, rderror.RdFault> [net, t
 // ```
 pub fn queue(t: RdTransaction,
              cmd: rdcmd.RdCommand) -> Result<RdTransaction, rderror.RdFault> [net, time]
-    todo("redis-nv.rdtx.queue")
+    // The command goes out either way and the reply is READ rather
+    // than faulted on: an error here is the queueing refusal, which is
+    // data about the block rather than a failure of the call.  Only a
+    // write or a decode that the connection itself could not carry
+    // ends this with `Err` — see the module comment.
+    let sent = rdclient.send(t.conn, cmd)!
+    let got = rdclient.read_reply(sent)!
+    var faults = list.clone(t.queue_faults)
+    faults = list.push(faults, rdresp.as_fault(got.reply))
+    var queued = list.clone(t.queued)
+    queued = list.push(queued, cmd)
+    Ok(RdTransaction { conn: got.conn, queued: queued, queue_faults: faults,
+                     watching: t.watching, open: t.open })
 
 // True when any queued command was refused, so `EXEC` will abort.
 //
@@ -166,7 +233,10 @@ pub fn queue(t: RdTransaction,
 // which command was wrong, rather than sending an `EXEC` it knows
 // will fail.
 pub fn will_abort(t: RdTransaction) -> Bool
-    todo("redis-nv.rdtx.will_abort")
+    for f in t.queue_faults
+        if f != None
+            return true
+    false
 
 // ── running ──────────────────────────────────────────────────────────
 
@@ -195,13 +265,36 @@ pub fn will_abort(t: RdTransaction) -> Bool
 //                         RdQueueAborted(i, f) => println("command ${i} was wrong")
 // ```
 pub fn exec(t: RdTransaction) -> Result<RdExecuted, rderror.RdFault> [net, time]
-    todo("redis-nv.rdtx.exec")
+    // Read rather than faulted on, because two of the three outcomes
+    // arrive as something an error-only reading would throw away: the
+    // null that means a watch was broken, and the `EXECABORT` that is
+    // the queue's own verdict.
+    let sent = rdclient.send(t.conn, rdcmd.command_text(["EXEC"], [], ""))!
+    let got = rdclient.read_reply(sent)!
+    // Every watch is gone whichever way this went — see the module
+    // comment — so what comes back is a plain connection and not a
+    // transaction to keep going with.
+    match got.reply
+        rdresp.RdNull           => Ok(RdExecuted { conn: got.conn, outcome: RdWatchBroken })
+        rdresp.RdArray(replies) =>
+            Ok(RdExecuted { conn: got.conn, outcome: RdExecuted(replies: replies[:]) })
+        _                       =>
+            match rdresp.as_fault(got.reply)
+                Some(f) => Ok(RdExecuted { conn: got.conn,
+                                         outcome: RdQueueAborted(at: first_fault(t.queue_faults),
+                                                                 fault: f) })
+                None    => Err(rderror.RdUnexpectedReply(want: "an array, a null or an error",
+                                                      got: rdresp.type_name(got.reply)))
 
 // Send `DISCARD` — throw the queued block away.
 //
 // Clears the watches too, which is the rule a retry loop gets wrong.
 pub fn discard(t: RdTransaction) -> Result<rdclient.RdConn, rderror.RdFault> [net, time]
-    todo("redis-nv.rdtx.discard")
+    // The connection is all there is to answer with: the queued block
+    // is thrown away, the watches are cleared with it, and the
+    // transaction value has nothing left to say.
+    let got = rdclient.call(t.conn, rdcmd.command_text(["DISCARD"], [], ""))!
+    Ok(got.conn)
 
 // True when a reply inside an `RdExecuted` is itself an error.
 //
@@ -217,7 +310,10 @@ pub fn discard(t: RdTransaction) -> Result<rdclient.RdConn, rderror.RdFault> [ne
 //     println("${rdtx.reply_failed(rdresp.RdError(v: "WRONGTYPE"))}")
 // ```
 pub fn reply_failed(f: rdresp.RdFrame) -> Bool
-    todo("redis-nv.rdtx.reply_failed")
+    // An error reply and nothing else.  A null is not a failure — it
+    // is a command in a block that ran and had nothing to answer with,
+    // which is the case a caller checking for "empty" gets wrong.
+    rdresp.is_error(f)
 
 // Which replies inside an outcome are errors, by position.
 //
@@ -227,4 +323,14 @@ pub fn reply_failed(f: rdresp.RdFrame) -> Bool
 // first.  Said here because that is exactly the mistake the shape
 // invites.
 pub fn failed_positions(o: RdExecOutcome) -> [Int]
-    todo("redis-nv.rdtx.failed_positions")
+    // The replies an outcome ran, or none for the two that did not run
+    // at all — an empty list either way, which is the confusion the
+    // doc comment warns about.
+    let replies = match o
+        RdExecuted(rs) => rs[:]
+        _              => no_replies()
+    var out: [Int] = []
+    for i in 0..list.len(replies)
+        if rdresp.is_error(list.get(replies, i, rdresp.RdNull))
+            out = list.push(out, i)
+    out

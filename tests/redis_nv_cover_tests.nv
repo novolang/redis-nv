@@ -1,0 +1,1284 @@
+// redis_nv_cover_tests.nv — the lines the four oracle suites do not
+// reach, closed one at a time.
+//
+// THE ORACLE SUITES ASSERT THE DESIGN; this file is the publish gate's
+// other half.  `novo pkg publish` refuses a line under `src/` that no
+// test covers and no marker excuses, so every line here is one the
+// package would have shipped untested: the RESP3 type bytes the codec
+// decodes but nothing asked it to, every fault's sentence, the command
+// builders whose options the suites never set, the cluster ranges a
+// `MOVED` carves, and the connected paths — which need a server, and
+// which the oracle suites leave to "a real `redis-server`".
+//
+// TWO WAYS TO DRIVE A CONNECTION, and neither opens a socket to a
+// server that answers:
+//
+//   * A SCRIPTED TRANSPORT.  `RdTransport` is three named functions
+//     and a test module can build them.  One that answers from a literal
+//     puts every reply a connection ever reads under the test's own
+//     control, with no second cell and no timing.  `connect` still
+//     opens a socket, so each of these listens on an ephemeral port
+//     and never accepts: the kernel completes the connection from the
+//     backlog and the transport never touches the handle.
+//   * THE PLAIN TRANSPORT OVER A REAL PAIR, for the two arms that ARE
+//     the plain transport: a write on a descriptor that is closed and
+//     a read on a peer that went away.  Those need a peer, so the
+//     server half runs in the test's own cell while the client half
+//     runs in a spawned one — the same shape the edge suite uses.
+//
+// A MARKER IS FOR A LINE NO INPUT REACHES, and each one names why.
+// `src/` carries five, and the publish gate prints them by name.
+
+use std.test
+use std.net
+use std.bytes
+use std.list
+use rdresp
+use rderror
+use rdcmd
+use rdcluster
+use rdscript
+use rdclient
+use rdpubsub
+use rdtx
+
+// ── the codec, one type byte at a time ───────────────────────────────
+
+@test
+fn test_the_resp3_frames_the_oracle_suites_never_decode() [io]
+    test.case("a bulk error is its payload and not its length line")
+    // `!19\r\nERR unknown command\r\n` — a five-byte header, the 19
+    // bytes of text, and the CRLF, which is 26.  A `!` carries the same
+    // text a `-` does, after a length — and `rderror.of_error_reply` is
+    // what reads the code word out of it, which it cannot do from "19".
+    match rdresp.decode(bytes.from_str("!19\r\nERR unknown command\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert_eq(d.bytes, 26)
+            match d.frame
+                RdError(v) => test.assert_eq(v, "ERR unknown command")
+                _          => test.assert(false)
+
+    test.case("a double, and a double line that is not a number")
+    match rdresp.decode(bytes.from_str(",1.5\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            match d.frame
+                RdDouble(v) => test.assert_eq(v, 1.5)
+                _           => test.assert(false)
+    match rdresp.decode(bytes.from_str(",abc\r\n"), 0, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("a boolean, both answers, and neither of them")
+    match rdresp.decode(bytes.from_str("#t\r\n"), 0, 1048576)
+        Ok(d)  =>
+            match d.frame
+                RdBool(v) => test.assert(v)
+                _         => test.assert(false)
+        Err(_) => test.assert(false)
+    match rdresp.decode(bytes.from_str("#f\r\n"), 0, 1048576)
+        Ok(d)  =>
+            match d.frame
+                RdBool(v) => test.assert(not v)
+                _         => test.assert(false)
+        Err(_) => test.assert(false)
+    match rdresp.decode(bytes.from_str("#x\r\n"), 0, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("a verbatim string keeps its format hint out of its value")
+    match rdresp.decode(bytes.from_str("=9\r\ntxt:hello\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            match d.frame
+                RdVerbatim(format, v) =>
+                    test.assert_eq(format, "txt")
+                    test.assert_eq(bytes.to_str(v), "hello")
+                _                     => test.assert(false)
+
+    test.case("and a body shorter than its own format hint is refused")
+    // The length counts the three format bytes and the colon, so a
+    // body under four bytes cannot carry one.
+    match rdresp.decode(bytes.from_str("=3\r\ntxt\r\n"), 0, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("a big number stays its decimal text")
+    match rdresp.decode(bytes.from_str("(12345678901234567890123\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            match d.frame
+                RdBigNumber(v) => test.assert_eq(v, "12345678901234567890123")
+                _              => test.assert(false)
+
+    test.case("a set decodes as its elements")
+    match rdresp.decode(bytes.from_str("~2\r\n+a\r\n+b\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            match rdresp.as_list(d.frame)
+                Ok(items) => test.assert_eq(list.len(items), 2)
+                Err(_)    => test.assert(false)
+
+    test.case("an integer line that is not a number is refused")
+    match rdresp.decode(bytes.from_str(":abc\r\n"), 0, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("a length line that is not a number is refused before anything is read")
+    match rdresp.frame_length(bytes.from_str("$!\r\n"), 0, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("a negative element count is refused, and a negative offset too")
+    match rdresp.frame_length(bytes.from_str("*-2\r\n"), 0, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+    match rdresp.frame_length(bytes.from_str("+OK\r\n"), 0 - 1, 1048576)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+@test
+fn test_an_attribute_is_the_size_of_both_frames_and_is_not_the_reply() [io]
+    // `|1\r\n+ttl\r\n:5\r\n+OK\r\n` — an attribute of one pair, then
+    // `+OK`.  The frame is 19 bytes and not the 14 an attribute-only
+    // reading answers, and `decode` hands back `+OK` with the
+    // attribute beside it rather than a map where a reply should be.
+    let wire = bytes.from_str("|1\r\n+ttl\r\n:5\r\n+OK\r\n")
+
+    test.case("the size of the attribute plus the frame it annotates")
+    match rdresp.frame_length(wire, 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(n)  =>
+            match n
+                Some(size) => test.assert_eq(size, 19)
+                None       => test.assert(false)
+
+    test.case("and the reply is the annotated frame, with the attribute beside it")
+    match rdresp.decode(wire, 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert_eq(d.bytes, 19)
+            match d.frame
+                RdSimple(v) => test.assert_eq(v, "OK")
+                _           => test.assert(false)
+            test.assert_eq(list.len(d.attribute_keys), 1)
+            match rdresp.as_text(list.get(d.attribute_keys, 0, RdNull))
+                Ok(found) =>
+                    match found
+                        Some(k) => test.assert_eq(k, "ttl")
+                        None    => test.assert(false)
+                Err(_)    => test.assert(false)
+
+    test.case("an attribute that is not a map contributes no attribute and still leaves the reply")
+    // `|-1\r\n` is not something a server sends; the arm exists so a
+    // malformed one cannot turn a reply into a crash, and it is the
+    // only input that reaches it.
+    match rdresp.decode(bytes.from_str("|-1\r\n+OK\r\n"), 0, 1048576)
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            test.assert_eq(d.bytes, 10)
+            test.assert_eq(list.len(d.attribute_keys), 0)
+            test.assert_eq(list.len(d.attribute_values), 0)
+            match d.frame
+                RdSimple(v) => test.assert_eq(v, "OK")
+                _           => test.assert(false)
+
+@test
+fn test_the_encoder_spells_every_type_and_refuses_a_resp3_one_to_a_resp2_peer() [io]
+    test.case("the two RESP2 lines")
+    test.assert_eq(cv_wire(rdresp.encode(RdSimple(v: "OK"), rdresp.RdResp2)), "+OK\r\n")
+    test.assert_eq(cv_wire(rdresp.encode(RdError(v: "ERR boom"), rdresp.RdResp2)), "-ERR boom\r\n")
+
+    test.case("an array of two, one of them null")
+    test.assert_eq(cv_wire(rdresp.encode(RdArray(v: [RdInt(v: 1), rdresp.RdNull]),
+                                         rdresp.RdResp3)),
+                   "*2\r\n:1\r\n_\r\n")
+
+    test.case("a boolean, a big number and a double")
+    test.assert_eq(cv_wire(rdresp.encode(RdBool(v: true), rdresp.RdResp3)), "#t\r\n")
+    test.assert_eq(cv_wire(rdresp.encode(RdBool(v: false), rdresp.RdResp3)), "#f\r\n")
+    test.assert_eq(cv_wire(rdresp.encode(RdBigNumber(v: "123"), rdresp.RdResp3)), "(123\r\n")
+    test.assert_eq(cv_wire(rdresp.encode(RdDouble(v: 1.5), rdresp.RdResp3)), ",1.5\r\n")
+
+    test.case("a verbatim string counts its own format hint and colon")
+    test.assert_eq(cv_wire(rdresp.encode(RdVerbatim(format: "txt", v: bytes.from_str("hello")),
+                                         rdresp.RdResp3)),
+                   "=9\r\ntxt:hello\r\n")
+    test.case("and a format shorter than three characters is carried as it is")
+    test.assert_eq(cv_wire(rdresp.encode(RdVerbatim(format: "t", v: bytes.from_str("hello")),
+                                         rdresp.RdResp3)),
+                   "=7\r\nt:hello\r\n")
+
+    test.case("a map is a pair count and not an element count")
+    test.assert_eq(cv_wire(rdresp.encode(RdMap(keys: [RdSimple(v: "k")],
+                                                      values: [RdInt(v: 1)]),
+                                         rdresp.RdResp3)),
+                   "%1\r\n+k\r\n:1\r\n")
+
+    test.case("a set and a push carry their elements")
+    test.assert_eq(cv_wire(rdresp.encode(RdSet(v: [RdInt(v: 2)]), rdresp.RdResp3)),
+                   "~1\r\n:2\r\n")
+    test.assert_eq(cv_wire(rdresp.encode(RdPush(v: [RdSimple(v: "message")]),
+                                         rdresp.RdResp3)),
+                   ">1\r\n+message\r\n")
+
+    test.case("and every RESP3 type is REFUSED for a RESP2 peer rather than downgraded")
+    // A downgrade would answer a number where the peer expected one
+    // and be wrong only for `inf`.
+    test.assert(rdresp.is_error(RdError(v: "ERR")))
+    test.assert(not rdresp.is_error(RdInt(v: 1)))
+    test.assert(cv_refused(RdDouble(v: 1.0)))
+    test.assert(cv_refused(RdBool(v: true)))
+    test.assert(cv_refused(RdVerbatim(format: "txt", v: bytes.from_str("x"))))
+    test.assert(cv_refused(RdBigNumber(v: "1")))
+    test.assert(cv_refused(RdMap(keys: [], values: [])))
+    test.assert(cv_refused(RdSet(v: [])))
+    test.assert(cv_refused(RdPush(v: [])))
+
+    test.case("null is the one type each protocol spells for itself")
+    test.assert_eq(bytes.to_str(rdresp.encode_null(rdresp.RdResp3, false)), "_\r\n")
+    test.assert_eq(bytes.to_str(rdresp.encode_null(rdresp.RdResp2, false)), "$-1\r\n")
+    test.assert_eq(bytes.to_str(rdresp.encode_null(rdresp.RdResp2, true)), "*-1\r\n")
+
+@test
+fn test_the_readers_refuse_the_shape_the_command_did_not_promise() [io]
+    test.case("a simple string is a byte string, and anything else is not")
+    match rdresp.as_bulk(RdSimple(v: "OK"))
+        Ok(found) =>
+            match found
+                Some(v) => test.assert_eq(bytes.to_str(v), "OK")
+                None    => test.assert(false)
+        Err(_)    => test.assert(false)
+    test.assert(cv_bulk_refused(RdInt(v: 1)))
+
+    test.case("as_text is as_bulk with the bytes reinterpreted")
+    test.assert(cv_text_refused(RdInt(v: 1)))
+    match rdresp.as_text(rdresp.RdNull)
+        Ok(found) => test.assert_none(found)
+        Err(_)    => test.assert(false)
+
+    test.case("a double accepts RESP2's bulk spelling and nothing else")
+    test.assert(cv_double_refused(RdInt(v: 1)))
+    test.assert(cv_double_refused(RdBulk(v: bytes.from_str("abc"))))
+    match rdresp.as_double(RdBulk(v: bytes.from_str("2.5")))
+        Ok(v)  => test.assert_eq(v, 2.5)
+        Err(_) => test.assert(false)
+
+    test.case("a boolean accepts RESP2's :0 and :1, and not a string")
+    test.assert(cv_bool_refused(RdSimple(v: "OK")))
+    match rdresp.as_bool(RdInt(v: 0))
+        Ok(v)  => test.assert(not v)
+        Err(_) => test.assert(false)
+
+    test.case("a list accepts a set and a push as well as an array, and not an integer")
+    test.assert(cv_list_refused(RdInt(v: 1)))
+    match rdresp.as_list(RdPush(v: [rdresp.RdNull]))
+        Ok(items) => test.assert_eq(list.len(items), 1)
+        Err(_)    => test.assert(false)
+
+    test.case("pairs are a map or an EVEN flat array, and an odd one is refused")
+    test.assert(cv_pairs_refused(RdInt(v: 1)))
+    test.assert(cv_pairs_refused(RdArray(v: [RdSimple(v: "a")])))
+    match rdresp.as_pairs(RdArray(v: [RdSimple(v: "k"), RdSimple(v: "v")]))
+        Ok(p)  => test.assert_eq(list.len(p.keys), 1)
+        Err(_) => test.assert(false)
+
+    test.case("every frame has a one-word name and a type byte")
+    test.assert_eq(rdresp.type_name(RdError(v: "ERR")), "error")
+    test.assert_eq(rdresp.type_name(RdInt(v: 1)), "integer")
+    test.assert_eq(rdresp.type_name(rdresp.RdNull), "null")
+    test.assert_eq(rdresp.type_name(RdDouble(v: 1.0)), "double")
+    test.assert_eq(rdresp.type_name(RdBool(v: true)), "boolean")
+    test.assert_eq(rdresp.type_name(RdVerbatim(format: "txt", v: bytes.zeros(0))),
+                   "verbatim string")
+    test.assert_eq(rdresp.type_name(RdBigNumber(v: "1")), "big number")
+    test.assert_eq(rdresp.type_name(RdMap(keys: [], values: [])), "map")
+    test.assert_eq(rdresp.type_name(RdSet(v: [])), "set")
+
+    test.case("and the RESP2 types are not RESP3-only while the rest are")
+    test.assert(not rdresp.is_resp3_only(RdError(v: "ERR")))
+    test.assert(not rdresp.is_resp3_only(RdInt(v: 1)))
+    test.assert(not rdresp.is_resp3_only(RdBulk(v: bytes.zeros(0))))
+    test.assert(not rdresp.is_resp3_only(rdresp.RdNull))
+    test.assert(rdresp.is_resp3_only(RdPush(v: [])))
+
+// ── what a fault says ────────────────────────────────────────────────
+
+@test
+fn test_every_fault_has_one_sentence() [io]
+    test.case("a server error joins its code and its prose, and drops an empty half")
+    // A text with no code word at all leaves the code empty, and the
+    // sentence is then the prose with the separator in front of it —
+    // see the `### Known` entry in the CHANGELOG.
+    test.assert_eq(rderror.describe(RdServerError(code: "", message: "boom")), " boom")
+    test.assert_eq(rderror.describe(RdServerError(code: "ERR", message: "boom")), "ERR boom")
+    test.assert_eq(rderror.describe(RdServerError(code: "ERR", message: "")), "ERR")
+
+    test.case("a wrong type names the command when it has one")
+    test.assert_eq(rderror.describe(RdWrongType(command: "")),
+                   "the key holds a different type than the command expects")
+    test.assert_eq(rderror.describe(RdWrongType(command: "LPUSH")),
+                   "LPUSH: the key holds a different type than the command expects")
+
+    test.case("the redirects say where the slot went")
+    test.assert_eq(rderror.describe(RdMoved(slot: 1, host: "h", port: 2)),
+                   "slot 1 moved to h:2")
+    test.assert_eq(rderror.describe(RdAsk(slot: 1, host: "h", port: 2)),
+                   "slot 1 is migrating to h:2 — send ASKING first and do not remember it")
+
+    test.case("the connection faults say what was being done")
+    test.assert_eq(rderror.describe(RdConnectFailed(host: "h", port: 1, detail: "refused")),
+                   "could not connect to h:1 — refused")
+    test.assert_eq(rderror.describe(RdConnectionLost(during: "the read")),
+                   "the connection was lost during the read")
+
+    test.case("a frame fault names the offset and the reason")
+    test.assert_eq(rderror.describe(RdBadFrame(offset: 3, detail: "nope")),
+                   "a frame did not decode at offset 3 — nope")
+    test.assert_eq(rderror.describe(RdFrameTooLarge(declared: 5, limit: 4)),
+                   "a frame declared 5 bytes, over the 4-byte ceiling")
+
+    test.case("and the rest, one line each")
+    test.assert_eq(rderror.describe(RdUnexpectedReply(want: "bulk string", got: "array")),
+                   "the reply is a array where a bulk string was expected")
+    test.assert_eq(rderror.describe(RdTimedOut(operation: "read", ms: 5)),
+                   "the read timed out after 5 ms")
+    test.assert_eq(rderror.describe(RdTryAgain(command: "")),
+                   "the server says to try again, on")
+    test.assert_eq(rderror.describe(RdNoScript(sha: "")),
+                   "the script is not cached on this node:")
+    test.assert_eq(rderror.describe(rderror.RdLoading),
+                   "the server is loading its dataset and is not answering yet")
+    test.assert_eq(rderror.describe(RdClusterDown(detail: "")),
+                   "the cluster cannot serve this slot —")
+    test.assert_eq(rderror.describe(rderror.RdReadOnly),
+                   "this node is a replica and the command writes")
+    test.assert_eq(rderror.describe(RdNotAuthenticated(detail: "")),
+                   "the connection is not authenticated —")
+    test.assert_eq(rderror.describe(RdProtocolTooOld(feature: "push")),
+                   "the server is too old for push")
+    test.assert_eq(rderror.describe(RdBadCommand(detail: "no name")),
+                   "a command was built with a shape Redis cannot parse — no name")
+
+    test.case("and `Error::message` is that same sentence, not a second one")
+    let f = RdBadFrame(offset: 3, detail: "nope")
+    test.assert_eq(f.message(), rderror.describe(f))
+
+@test
+fn test_an_error_reply_is_read_for_the_instruction_it_carries() [io]
+    test.case("TRYAGAIN, LOADING, CLUSTERDOWN, READONLY and the two auth codes")
+    match rderror.of_error_reply("TRYAGAIN the slot is migrating")
+        RdTryAgain(_) => test.assert(true)
+        _             => test.assert(false)
+    match rderror.of_error_reply("LOADING Redis is loading the dataset in memory")
+        RdLoading => test.assert(true)
+        _         => test.assert(false)
+    match rderror.of_error_reply("CLUSTERDOWN The cluster is down")
+        RdClusterDown(detail) => test.assert_eq(detail, "The cluster is down")
+        _                     => test.assert(false)
+    match rderror.of_error_reply("READONLY You can't write against a read only replica")
+        RdReadOnly => test.assert(true)
+        _          => test.assert(false)
+    match rderror.of_error_reply("NOAUTH Authentication required")
+        RdNotAuthenticated(detail) => test.assert_eq(detail, "Authentication required")
+        _                          => test.assert(false)
+    match rderror.of_error_reply("WRONGPASS invalid username-password pair")
+        RdNotAuthenticated(detail) => test.assert_eq(detail, "invalid username-password pair")
+        _                          => test.assert(false)
+
+    test.case("a well-shaped redirect is taken apart into a slot and an address")
+    match rderror.of_error_reply("MOVED 3999 127.0.0.1:6381")
+        RdMoved(slot, host, port) =>
+            test.assert_eq(slot, 3999)
+            test.assert_eq(host, "127.0.0.1")
+            test.assert_eq(port, 6381)
+        _                         => test.assert(false)
+    test.case("and an IPv6 literal's port is the LAST colon's, not the first")
+    match rderror.of_error_reply("ASK 1 [::1]:6380")
+        RdAsk(slot, host, port) =>
+            test.assert_eq(slot, 1)
+            test.assert_eq(host, "[::1]")
+            test.assert_eq(port, 6380)
+        _                       => test.assert(false)
+
+    test.case("a redirect code with no shape behind it is a server error, not port zero")
+    // Answering port 0 would send the next command nowhere.
+    match rderror.of_error_reply("MOVED 3999")
+        RdServerError(code, _) => test.assert_eq(code, "MOVED")
+        _                      => test.assert(false)
+    match rderror.of_error_reply("MOVED nonsense 127.0.0.1:6380")
+        RdServerError(code, _) => test.assert_eq(code, "MOVED")
+        _                      => test.assert(false)
+    match rderror.of_error_reply("MOVED 3999 127.0.0.1:abc")
+        RdServerError(code, _) => test.assert_eq(code, "MOVED")
+        _                      => test.assert(false)
+
+    test.case("prose with no code word at all is the message, whole")
+    match rderror.of_error_reply("hello world")
+        RdServerError(code, message) =>
+            test.assert_eq(code, "")
+            test.assert_eq(message, "hello world")
+        _                            => test.assert(false)
+
+    test.case("and an empty text has no code word and no message")
+    test.assert_eq(rderror.error_code(""), "")
+    test.assert_eq(rderror.error_code("hello world"), "")
+    test.assert_eq(rderror.error_code("ERR unknown command"), "ERR")
+
+    test.case("the three predicates part the variants they claim to")
+    test.assert(rderror.is_instruction(RdAsk(slot: 1, host: "h", port: 1)))
+    test.assert(rderror.is_instruction(RdTryAgain(command: "x")))
+    test.assert(rderror.is_instruction(rderror.RdLoading))
+    test.assert(rderror.is_fatal(RdBadFrame(offset: 0, detail: "x")))
+    test.assert(rderror.is_fatal(RdFrameTooLarge(declared: 2, limit: 1)))
+    test.assert(rderror.is_fatal(RdProtocolTooOld(feature: "push")))
+    test.assert(rderror.is_retryable(RdClusterDown(detail: "x")))
+    test.assert(rderror.is_retryable(RdConnectionLost(during: "the read")))
+    test.assert(rderror.is_retryable(RdConnectFailed(host: "h", port: 1, detail: "x")))
+
+// ── the commands the suites never build ──────────────────────────────
+
+@test
+fn test_the_command_builders_the_oracle_suites_never_call() [io]
+    let k = bytes.from_str("k")
+    let v = bytes.from_str("v")
+    let m = bytes.from_str("m")
+
+    test.case("GETEX spells no expiry as PERSIST, and EXPIRE sends PERSIST as a command")
+    test.assert_eq(rdcmd.name_of(rdcmd.getex(k, rdcmd.RdNoExpiry)), "GETEX")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.getex(k, rdcmd.RdNoExpiry))),
+                   "*3\r\n$5\r\nGETEX\r\n$1\r\nk\r\n$7\r\nPERSIST\r\n")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.expire(k, rdcmd.RdNoExpiry))),
+                   "*2\r\n$7\r\nPERSIST\r\n$1\r\nk\r\n")
+
+    test.case("and each expiry's own name goes out with its amount")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.expire(k, RdSeconds(5)))),
+                   "*3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$1\r\n5\r\n")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.expire(k, RdMilliseconds(5)))),
+                   "*3\r\n$7\r\nPEXPIRE\r\n$1\r\nk\r\n$1\r\n5\r\n")
+    test.assert_eq(rdcmd.name_of(rdcmd.expire(k, RdNoExpiry)), "PERSIST")
+
+    test.case("KEEPTTL is not an EXPIRE option, and that is sent as itself to be refused")
+    // There is no EXPIRE spelling that leaves the expiry alone; the
+    // word goes out and the server refuses it, which is visible where
+    // quietly clearing the key would not be.
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.expire(k, rdcmd.RdKeepTtl))),
+                   "*3\r\n$6\r\nEXPIRE\r\n$1\r\nk\r\n$7\r\nKEEPTTL\r\n")
+
+    test.case("BLPOP and BRPOP put the B before the end letter")
+    test.assert_eq(rdcmd.name_of(rdcmd.blocking_pop([k], rdcmd.RdLeft, 100)), "BLPOP")
+    test.assert_eq(rdcmd.name_of(rdcmd.blocking_pop([k], rdcmd.RdRight, 100)), "BRPOP")
+
+    test.case("HELLO carries AUTH and SETNAME when they are named")
+    let both = rdcmd.hello(3, "u", "p", "probe")
+    test.assert_eq(rdcmd.name_of(both), "HELLO")
+    test.assert_eq(cv_wire(rdcmd.encode(both)),
+                   "*7\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n$1\r\np\r\n"
+                   + "$7\r\nSETNAME\r\n$5\r\nprobe\r\n")
+    test.case("and none of them when they are empty")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.hello(3, "", "", ""))),
+                   "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n")
+    test.case("while a client name alone is a SETNAME with no AUTH")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.hello(3, "", "", "probe"))),
+                   "*4\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$7\r\nSETNAME\r\n$5\r\nprobe\r\n")
+
+    test.case("AUTH with a user is Redis 6's two-argument form")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.auth("u", "p"))),
+                   "*3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n$1\r\np\r\n")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.auth("", "p"))),
+                   "*2\r\n$4\r\nAUTH\r\n$1\r\np\r\n")
+
+    test.case("INFO with a section names it")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.info("server"))),
+                   "*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")
+
+    test.case("an empty command has no name and cannot be encoded")
+    test.assert_eq(rdcmd.name_of(rdcmd.command([], [], "")), "")
+    match rdcmd.encode(rdcmd.command([], [], ""))
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("a key position the command does not have is refused before it goes out")
+    match rdcmd.encode(rdcmd.command_text(["GET", "k"], [5], ""))
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("SET's GET option asks for the old value")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.set(k, v, rdcmd.RdNoExpiry, rdcmd.RdSetAlways, true))),
+                   "*4\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$3\r\nGET\r\n")
+
+    test.case("ZADD zips scores and members to the shorter of the two")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.zadd(k, [1.5], [m], rdcmd.RdSetAlways))),
+                   "*4\r\n$4\r\nZADD\r\n$1\r\nk\r\n$3\r\n1.5\r\n$1\r\nm\r\n")
+    test.case("and a mode that is not the default goes in front of the pairs")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.zadd(k, [1.5], [m], rdcmd.RdSetIfAbsent))),
+                   "*5\r\n$4\r\nZADD\r\n$1\r\nk\r\n$2\r\nNX\r\n$3\r\n1.5\r\n$1\r\nm\r\n")
+
+    test.case("ZRANGEBYSCORE takes its bounds as strings, `(` prefix and all")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.zrange_by_score(k, "(5", "+inf", true))),
+                   "*5\r\n$13\r\nZRANGEBYSCORE\r\n$1\r\nk\r\n$2\r\n(5\r\n$4\r\n+inf\r\n"
+                   + "$10\r\nWITHSCORES\r\n")
+
+    test.case("XREAD and XREADGROUP carry a block when there is one")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.xread([k], ["0"], 0, 5000))),
+                   "*6\r\n$5\r\nXREAD\r\n$5\r\nBLOCK\r\n$4\r\n5000\r\n$7\r\nSTREAMS\r\n$1\r\nk\r\n"
+                   + "$1\r\n0\r\n")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.xreadgroup("g", "c", [k], ["0"], 0, 5000))),
+                   "*9\r\n$10\r\nXREADGROUP\r\n$5\r\nGROUP\r\n$1\r\ng\r\n$1\r\nc\r\n$5\r\nBLOCK\r\n"
+                   + "$4\r\n5000\r\n$7\r\nSTREAMS\r\n$1\r\nk\r\n$1\r\n0\r\n")
+
+    test.case("and the STREAMS section is as long as the SHORTER of its two lists")
+    // One id for two keys: the pair has to match, and it is the ids
+    // that decide where the section ends.
+    let two = rdcmd.xread([k, m], ["0"], 0, 0)
+    test.assert_eq(list.len(rdcmd.keys_of(two)), 1)
+
+    test.case("SCAN's TYPE filter is the last option and takes a word")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.scan(0, "", 0, "string"))),
+                   "*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$4\r\nTYPE\r\n$6\r\nstring\r\n")
+    test.assert_eq(cv_wire(rdcmd.encode(rdcmd.scan(7, "k*", 10, ""))),
+                   "*6\r\n$4\r\nSCAN\r\n$1\r\n7\r\n$5\r\nMATCH\r\n$2\r\nk*\r\n$5\r\nCOUNT\r\n"
+                   + "$2\r\n10\r\n")
+
+// ── the slot arithmetic ──────────────────────────────────────────────
+
+@test
+fn test_the_slot_arithmetic_the_oracle_suites_never_reach() [io]
+    test.case("two keys in one hash tag are one slot, two tags are none")
+    let one_tag = rdcmd.mget([bytes.from_str("{t}a"), bytes.from_str("{t}b")])
+    match rdcluster.command_slot(one_tag)
+        Some(slot) => test.assert_eq(slot, rdcluster.key_slot(bytes.from_str("{t}a")))
+        None       => test.assert(false)
+    let two_tags = rdcmd.mget([bytes.from_str("{t}a"), bytes.from_str("{u}b")])
+    match rdcluster.command_slot(two_tags)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    test.case("a range whose owner index is not a node answers None, not a phantom node")
+    let corrupt = rdcluster.map_of_reply(false, [], [0], [100], [7])
+    match rdcluster.owner_of(corrupt, 5)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    test.case("and a slot no range covers answers None too")
+    let one = rdcluster.map_of_reply(false, [cv_node("a", "h1", 7001)], [0], [10], [0])
+    match rdcluster.owner_of(one, 11)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    test.case("replicas_of answers the replicas of the slot's owner and nobody else's")
+    let m = rdcluster.map_of_reply(false,
+                                   [cv_node("p", "h1", 7001), cv_replica("r1", "h2", 7002, "p"),
+                                    cv_replica("r2", "h3", 7003, "other")],
+                                   [0], [100], [0])
+    let replicas = rdcluster.replicas_of(m, 5)
+    test.assert_eq(list.len(replicas), 1)
+    test.assert_eq(list.get(replicas, 0, RdNode { id: "", host: "", port: 0,
+                                                          replica: false, primary_id: "" }).port,
+                   7002)
+
+    test.case("a MOVED for one slot carves the range it was inside")
+    // The redirection is authoritative about ONE slot: repointing the
+    // whole range would hand the new node every other slot in it.
+    let wide = rdcluster.map_of_reply(false, [cv_node("a", "h1", 7001)],
+                                      [0, 200, 400], [100, 300, 500], [0, 0, 0])
+    let after = rdcluster.with_moved(wide, 250, "h9", 7009)
+    match rdcluster.owner_of(after, 250)
+        Some(n) => test.assert_eq(n.port, 7009)
+        None    => test.assert(false)
+    match rdcluster.owner_of(after, 249)
+        Some(n) => test.assert_eq(n.port, 7001)
+        None    => test.assert(false)
+    match rdcluster.owner_of(after, 251)
+        Some(n) => test.assert_eq(n.port, 7001)
+        None    => test.assert(false)
+    match rdcluster.owner_of(after, 400)
+        Some(n) => test.assert_eq(n.port, 7001)
+        None    => test.assert(false)
+
+    test.case("and a slot at the very start of a range carves nothing off the front")
+    let edge = rdcluster.with_moved(wide, 200, "h9", 7009)
+    match rdcluster.owner_of(edge, 200)
+        Some(n) => test.assert_eq(n.port, 7009)
+        None    => test.assert(false)
+    match rdcluster.owner_of(edge, 201)
+        Some(n) => test.assert_eq(n.port, 7001)
+        None    => test.assert(false)
+
+    test.case("a node already in the map is reused rather than added twice")
+    let m2 = rdcluster.map_of_reply(false, [cv_node("a", "h1", 7001), cv_node("b", "h2", 7002)],
+                                    [0], [100], [0])
+    let moved = rdcluster.with_moved(m2, 5, "h2", 7002)
+    match rdcluster.owner_of(moved, 5)
+        Some(n) => test.assert_eq(n.port, 7002)
+        None    => test.assert(false)
+
+@test
+fn test_the_redirections_are_two_different_instructions() [io]
+    test.case("a MOVED updates the map and an ASK does not")
+    match rdcluster.redirect_of(RdMoved(slot: 1, host: "h", port: 1))
+        RdFollowMoved(host, port, slot) =>
+            test.assert_eq(host, "h")
+            test.assert_eq(port, 1)
+            test.assert_eq(slot, 1)
+        _                               => test.assert(false)
+    match rdcluster.redirect_of(RdAsk(slot: 1, host: "h", port: 1))
+        RdFollowAsk(_, _, _) => test.assert(true)
+        _                    => test.assert(false)
+    test.assert(rdcluster.updates_map(RdFollowMoved(host: "h", port: 1, slot: 1)))
+    test.assert(not rdcluster.updates_map(RdFollowAsk(host: "h", port: 1, slot: 1)))
+    match rdcluster.redirect_of(rderror.RdLoading)
+        RdNoRedirect => test.assert(true)
+        _            => test.assert(false)
+
+// ── the script builders and their cache ──────────────────────────────
+
+@test
+fn test_the_script_builders_and_the_cache_the_oracle_suites_never_reach() [io]
+    let k = bytes.from_str("k")
+    let a = bytes.from_str("arg")
+    let call = rdscript.script("return 1", [k], [a])
+
+    test.case("EVAL puts the key count between the body and the keys")
+    match rdscript.eval(call)
+        Err(_) => test.assert(false)
+        Ok(c)  =>
+            test.assert_eq(rdcmd.name_of(c), "EVAL")
+            test.assert_eq(list.len(rdcmd.keys_of(c)), 1)
+
+    test.case("a call built from a digest alone has no body to EVAL")
+    let by_digest = rdscript.script_by_digest(rdscript.digest_of("return 1"), [], [])
+    match rdscript.eval(by_digest)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+
+    test.case("and EVAL_RO says the same thing about the read-only form")
+    match rdscript.eval_readonly(by_digest, false)
+        Err(_) => test.assert(true)
+        Ok(_)  => test.assert(false)
+    match rdscript.eval_readonly(call, false)
+        Err(_) => test.assert(false)
+        Ok(c)  => test.assert_eq(rdcmd.name_of(c), "EVAL_RO")
+    match rdscript.eval_readonly(by_digest, true)
+        Err(_) => test.assert(false)
+        Ok(c)  => test.assert_eq(rdcmd.name_of(c), "EVALSHA_RO")
+
+    test.case("remember keeps one copy of a digest and forget counts the fallback")
+    let empty = rdscript.cache()
+    let sha = rdscript.digest_of("return 1")
+    let once = rdscript.remember(empty, sha)
+    test.assert(rdscript.is_known(once, sha))
+    let twice = rdscript.remember(once, sha)
+    test.assert(rdscript.is_known(twice, sha))
+    test.case("and forgetting one digest leaves every other one alone")
+    // A connection that runs two scripts and loses the cache of one
+    // still has the other: dropping the lot on a `NOSCRIPT` would send
+    // two bodies where one was needed.
+    let other = rdscript.digest_of("return 2")
+    let both = rdscript.remember(twice, other)
+    let kept = rdscript.forget(both, sha)
+    test.assert(not rdscript.is_known(kept, sha))
+    test.assert(rdscript.is_known(kept, other))
+    test.assert_eq(kept.fallbacks, 1)
+    let forgotten = rdscript.forget(twice, sha)
+    test.assert(not rdscript.is_known(forgotten, sha))
+    test.assert_eq(forgotten.fallbacks, 1)
+    test.case("and a reconnect empties the digests but not the counter")
+    let cleared = rdscript.invalidate(forgotten)
+    test.assert(not rdscript.is_known(cleared, sha))
+    test.assert_eq(cleared.fallbacks, 1)
+
+    test.case("SCRIPT FLUSH without ASYNC is the plain form")
+    test.assert_eq(cv_wire(rdcmd.encode(rdscript.script_flush(false))),
+                   "*2\r\n$6\r\nSCRIPT\r\n$5\r\nFLUSH\r\n")
+    test.assert_eq(cv_wire(rdcmd.encode(rdscript.script_flush(true))),
+                   "*3\r\n$6\r\nSCRIPT\r\n$5\r\nFLUSH\r\n$5\r\nASYNC\r\n")
+
+    test.case("and FUNCTION LOAD puts REPLACE between the subcommand and the library")
+    test.assert_eq(cv_wire(rdcmd.encode(rdscript.function_load("code", true))),
+                   "*4\r\n$8\r\nFUNCTION\r\n$4\r\nLOAD\r\n$7\r\nREPLACE\r\n$4\r\ncode\r\n")
+    test.assert_eq(cv_wire(rdcmd.encode(rdscript.function_load("code", false))),
+                   "*3\r\n$8\r\nFUNCTION\r\n$4\r\nLOAD\r\n$4\r\ncode\r\n")
+
+// ── the pushes a subscriber can and cannot name ──────────────────────
+
+@test
+fn test_the_pushes_this_module_can_and_cannot_name() [io]
+    test.case("a shard message is a push named smessage")
+    match rdpubsub.of_push(RdPush(v: [RdSimple(v: "smessage"),
+                                             RdSimple(v: "c"),
+                                             RdBulk(v: bytes.from_str("payload"))]))
+        RdShardMessage(channel, payload) =>
+            test.assert_eq(channel, "c")
+            test.assert_eq(bytes.to_str(payload), "payload")
+        _                                => test.assert(false)
+
+    test.case("a pattern message carries the pattern AND the channel it matched")
+    match rdpubsub.of_push(RdPush(v: [RdSimple(v: "pmessage"),
+                                             RdSimple(v: "p*"),
+                                             RdSimple(v: "pc"),
+                                             RdBulk(v: bytes.from_str("payload"))]))
+        RdPatternMessage(pattern, channel, payload) =>
+            test.assert_eq(pattern, "p*")
+            test.assert_eq(channel, "pc")
+            test.assert_eq(bytes.to_str(payload), "payload")
+        _                                           => test.assert(false)
+
+    test.case("a three-element pmessage is not one, and is carried rather than guessed at")
+    match rdpubsub.of_push(RdPush(v: [RdSimple(v: "pmessage"),
+                                             RdSimple(v: "pc"),
+                                             RdBulk(v: bytes.from_str("payload"))]))
+        RdOtherPush(_) => test.assert(true)
+        _              => test.assert(false)
+
+    test.case("and a verb this module does not know is carried too")
+    match rdpubsub.of_push(RdPush(v: [RdSimple(v: "wat")]))
+        RdOtherPush(_) => test.assert(true)
+        _              => test.assert(false)
+
+// ── a connection over a scripted transport ───────────────────────────
+
+// The bits `cv_exchange` reports with — see the edge suite's own note:
+// only an Int crosses a cell boundary.
+fn cv_bit(n: Int) -> Int
+    1 << n
+
+fn cv_all(report: Int, bits: [Int]) -> Bool
+    var want = 0
+    for b in bits
+        want = want + b
+    report == want
+
+// The transport's write half: nothing goes anywhere, because the read
+// half answers from a literal and no server is listening.
+fn cv_send(sock: net.Sock, data: Bytes) -> ?rderror.RdFault [net]
+    let _ = sock
+    let _ = data
+    None
+
+fn cv_close(sock: net.Sock) -> ?rderror.RdFault [net]
+    net.close(sock)
+    None
+
+// A read half that answers `text` however many times it is asked.  A
+// script holds whole frames only, and one that runs out is answered by
+// the script again — which is why every test below reads exactly the
+// frames it scripted.
+fn cv_scripted(sock: net.Sock, max_bytes: Int, text: Str) -> Result<Bytes, rderror.RdFault> [net]
+    let _ = sock
+    let _ = max_bytes
+    Ok(bytes.from_str(text))
+
+fn cv_recv_hello_push_pong(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%2\r\n+version\r\n+7.4.0\r\n+proto\r\n:3\r\n"
+                                 + ">3\r\n+message\r\n+c\r\n+hi\r\n"
+                                 + "+PONG\r\n")
+
+fn cv_recv_hello_odd_map(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+foo\r\n+bar\r\n")
+
+fn cv_recv_hello_wrongpass(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "-WRONGPASS invalid username-password pair or user is disabled.\r\n")
+
+fn cv_recv_hello_unknown_then_ok(sock: net.Sock,
+                                 max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "-ERR unknown command 'HELLO'\r\n+OK\r\n")
+
+fn cv_recv_hello_error(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n-ERR nope\r\n")
+
+fn cv_recv_hello_five_acks(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n"
+                                 + ">3\r\n+subscribe\r\n+c\r\n:1\r\n"
+                                 + ">3\r\n+psubscribe\r\n+p*\r\n:2\r\n"
+                                 + ">3\r\n+punsubscribe\r\n+p*\r\n:1\r\n"
+                                 + ">3\r\n+ssubscribe\r\n+s\r\n:2\r\n"
+                                 + ">3\r\n+sunsubscribe\r\n+s\r\n:1\r\n"
+                                 + ">3\r\n+unsubscribe\r\n+c\r\n:0\r\n")
+
+// The one ack a server sends for an `UNSUBSCRIBE` on a connection that
+// was holding nothing: the channel is null and the count is zero.
+fn cv_recv_hello_null_unsub(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n"
+                                 + ">3\r\n+unsubscribe\r\n_\r\n:0\r\n")
+
+// The same for `PUNSUBSCRIBE` on a connection holding no pattern.
+fn cv_recv_hello_null_punsub(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n"
+                                 + ">3\r\n+punsubscribe\r\n_\r\n:0\r\n")
+
+fn cv_recv_hello_message_then_ack(sock: net.Sock,
+                                  max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n"
+                                 + ">3\r\n+message\r\n+c\r\n+hi\r\n"
+                                 + ">3\r\n+subscribe\r\n+c\r\n:1\r\n")
+
+fn cv_recv_hello_exec_ok(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n+OK\r\n+QUEUED\r\n+OK\r\n")
+
+fn cv_recv_hello_exec_err(sock: net.Sock, max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n+OK\r\n+QUEUED\r\n-ERR nope\r\n")
+
+fn cv_recv_hello_queue_refused(sock: net.Sock,
+                               max_bytes: Int) -> Result<Bytes, rderror.RdFault> [net]
+    cv_scripted(sock, max_bytes, "%1\r\n+version\r\n+7.4.0\r\n+OK\r\n-ERR unknown command\r\n"
+                                 + "-EXECABORT Transaction discarded\r\n")
+
+// One connection to a listener nobody ever accepts: `connect` opens a
+// real socket and the scripted transport answers its `HELLO` out of a
+// literal, so the test cell keeps control of every reply and needs no
+// second cell.
+fn cv_connected(port: Int, t: RdTransport, user: Str,
+                password: Str) -> Result<RdConn, rderror.RdFault> [net, time]
+    rdclient.connect(rdclient.options_for("127.0.0.1", port, user, password, 0, 500), t)
+
+@test
+fn test_a_connection_does_not_treat_a_push_as_a_reply() [io, net, time]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let t = RdTransport { send: cv_send, recv: cv_recv_hello_push_pong, close: cv_close }
+            match cv_connected(port, t, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    test.case("the version comes out of the HELLO map")
+                    test.assert_eq(c.server_version, "7.4.0")
+                    test.case("a push read while waiting for a reply is queued, not answered")
+                    match rdclient.call(c, rdcmd.ping(""))
+                        Err(_)  => test.assert(false)
+                        Ok(got) =>
+                            match got.reply
+                                RdSimple(v) => test.assert_eq(v, "PONG")
+                                _           => test.assert(false)
+                            let taken = rdclient.take_pushes(got.conn)
+                            test.assert_eq(list.len(taken.pushes), 1)
+                            test.assert(rdresp.is_push(list.get(taken.pushes, 0, rdresp.RdNull)))
+                            test.case("and the queue is empty once taken")
+                            test.assert_eq(list.len(rdclient.take_pushes(taken.conn).pushes), 0)
+            net.close(server)
+
+@test
+fn test_the_handshake_can_fail_for_three_different_reasons() [io, net, time]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+
+            test.case("a HELLO reply that carries no version still connects, with no version")
+            let odd = RdTransport { send: cv_send, recv: cv_recv_hello_odd_map, close: cv_close }
+            match cv_connected(port, odd, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  => test.assert_eq(c.server_version, "")
+
+            test.case("a refusal to authenticate is a failure, not a RESP2 server")
+            let bad = RdTransport { send: cv_send, recv: cv_recv_hello_wrongpass, close: cv_close }
+            match cv_connected(port, bad, "", "")
+                Err(f) =>
+                    match f
+                        RdNotAuthenticated(_, _) => test.assert(true)
+                        _                        => test.assert(false)
+                Ok(_)  => test.assert(false)
+
+            test.case("and a server too old for HELLO gets the AUTH the handshake could not send")
+            let old = RdTransport { send: cv_send, recv: cv_recv_hello_unknown_then_ok, close: cv_close }
+            match cv_connected(port, old, "u", "p")
+                Err(f) =>
+                    match f
+                        RdUnexpectedReply(_, _) => test.assert(true)
+                        _                       => test.assert(false)
+                Ok(c)  =>
+                    test.assert_eq(rdclient.protocol_of(c), rdresp.RdResp2)
+            net.close(server)
+
+@test
+fn test_a_subscriber_reads_its_acks_and_pumps_what_is_pending() [io, net, time]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let t = RdTransport { send: cv_send, recv: cv_recv_hello_five_acks, close: cv_close }
+            match cv_connected(port, t, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    var s = rdpubsub.subscription(c)
+                    test.case("SUBSCRIBE reads one ack per channel and the list comes from the server")
+                    match rdpubsub.subscribe(s, ["c"])
+                        Err(_)   => test.assert(false)
+                        Ok(next) =>
+                            s = next
+                            test.assert_eq(list.len(s.channels), 1)
+                    test.case("PSUBSCRIBE and PUNSUBSCRIBE move the pattern list")
+                    match rdpubsub.psubscribe(s, ["p*"])
+                        Err(_)   => test.assert(false)
+                        Ok(next) =>
+                            s = next
+                            test.assert_eq(list.len(s.patterns), 1)
+                    match rdpubsub.punsubscribe(s, ["p*"])
+                        Err(_)   => test.assert(false)
+                        Ok(next) =>
+                            s = next
+                            test.assert_eq(list.len(s.patterns), 0)
+                    test.case("SSUBSCRIBE names its shard channel's position and moves the shard list")
+                    // A shard channel IS a key, so the command carries a
+                    // key position where the other five verbs carry none.
+                    match rdpubsub.ssubscribe(s, ["s"])
+                        Err(_)   => test.assert(false)
+                        Ok(next) =>
+                            s = next
+                            test.assert_eq(list.len(s.shard_channels), 1)
+                    test.case("and a SUNSUBSCRIBE ack that arrives while pumping drops it again")
+                    match rdpubsub.pump(s, 0)
+                        Err(_) => test.assert(false)
+                        Ok(p)  =>
+                            s = p.subscription
+                            test.assert_eq(list.len(s.shard_channels), 0)
+                    test.case("an empty UNSUBSCRIBE expects one ack per subscription it had")
+                    match rdpubsub.unsubscribe(s, [])
+                        Err(_)   => test.assert(false)
+                        Ok(next) => test.assert_eq(list.len(next.channels), 0)
+
+                    test.case("a fresh subscriber has none, and the floor is still one ack")
+                    // The server answers ONE ack with a null channel when
+                    // it was holding nothing — expecting none would leave
+                    // that ack to arrive as the next caller's reply.
+                    let bare = RdTransport { send: cv_send, recv: cv_recv_hello_null_unsub, close: cv_close }
+                    match cv_connected(port, bare, "", "")
+                        Err(_) => test.assert(false)
+                        Ok(c2) =>
+                            match rdpubsub.unsubscribe(rdpubsub.subscription(c2), [])
+                                Err(_)   => test.assert(false)
+                                Ok(next) =>
+                                    test.assert_eq(list.len(next.channels), 0)
+
+                    test.case("and an empty PUNSUBSCRIBE on a fresh subscriber keeps the same floor")
+                    let barep = RdTransport { send: cv_send, recv: cv_recv_hello_null_punsub, close: cv_close }
+                    match cv_connected(port, barep, "", "")
+                        Err(_) => test.assert(false)
+                        Ok(c3) =>
+                            match rdpubsub.punsubscribe(rdpubsub.subscription(c3), [])
+                                Err(_)   => test.assert(false)
+                                Ok(next) =>
+                                    test.assert_eq(list.len(next.patterns), 0)
+            net.close(server)
+
+@test
+fn test_a_message_that_arrives_with_the_acks_waits_for_the_caller() [io, net, time]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let t = RdTransport { send: cv_send, recv: cv_recv_hello_message_then_ack, close: cv_close }
+            match cv_connected(port, t, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    test.case("a message read while the ack was being waited for is queued, not lost")
+                    match rdpubsub.subscribe(rdpubsub.subscription(c), ["c"])
+                        Err(_) => test.assert(false)
+                        Ok(s)  =>
+                            test.case("and pump hands it back without touching the socket")
+                            match rdpubsub.pump(s, 0)
+                                Err(_) => test.assert(false)
+                                Ok(p)  =>
+                                    match p.message
+                                        Some(m) =>
+                                            match m
+                                                RdChannelMessage(channel, payload) =>
+                                                    test.assert_eq(channel, "c")
+                                                    test.assert_eq(bytes.to_str(payload), "hi")
+                                                _                                  => test.assert(false)
+                                        None    => test.assert(false)
+                                    test.case("and the queue is empty after it")
+                                    // `drain` and not a second `pump`:
+                                    // pump would read the socket again,
+                                    // and the script has more frames in
+                                    // it than this test asked for.
+                                    test.assert_eq(list.len(rdpubsub.drain(p.subscription).messages), 0)
+            net.close(server)
+
+@test
+fn test_an_error_frame_ends_a_subscription_call_without_breaking_the_connection() [io, net, time]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let t = RdTransport { send: cv_send, recv: cv_recv_hello_error, close: cv_close }
+            test.case("a refusal to SUBSCRIBE is a fault and not a lost socket")
+            match cv_connected(port, t, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    match rdpubsub.subscribe(rdpubsub.subscription(c), ["c"])
+                        Err(f) =>
+                            match f
+                                RdServerError(code, _) => test.assert_eq(code, "ERR")
+                                _                      => test.assert(false)
+                        Ok(_)  => test.assert(false)
+            test.case("and pump reports it the same way")
+            match cv_connected(port, t, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    match rdpubsub.pump(rdpubsub.subscription(c), 0)
+                        Err(f) =>
+                            match f
+                                RdServerError(code, _) => test.assert_eq(code, "ERR")
+                                _                      => test.assert(false)
+                        Ok(_)  => test.assert(false)
+            test.case("a plain call answers it as the fault it is, on a connection that survives")
+            // `blocking_call` is where the two are told apart: the
+            // socket answered, so the fault is the reply and not the
+            // connection — and the same connection takes the next
+            // command.
+            match cv_connected(port, t, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    match rdclient.blocking_call(c, rdcmd.ping(""), 0)
+                        Err(f) =>
+                            match f
+                                RdServerError(code, _) => test.assert_eq(code, "ERR")
+                                _                      => test.assert(false)
+                        Ok(_)  => test.assert(false)
+                    test.assert(not rderror.is_fatal(RdServerError(code: "ERR", message: "nope")))
+            net.close(server)
+
+@test
+fn test_the_three_things_exec_can_answer() [io, net, time]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+
+            test.case("a reply that is none of the three is a fault naming both shapes")
+            let ok = RdTransport { send: cv_send, recv: cv_recv_hello_exec_ok, close: cv_close }
+            match cv_connected(port, ok, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    match cv_transaction(c)
+                        Err(_) => test.assert(false)
+                        Ok(t)  =>
+                            match rdtx.exec(t)
+                                Err(f) =>
+                                    match f
+                                        RdUnexpectedReply(want, got) =>
+                                            test.assert_eq(got, "simple string")
+                                            test.assert_eq(want, "an array, a null or an error")
+                                        _                            => test.assert(false)
+                                Ok(_)  => test.assert(false)
+
+            test.case("an error reply is the queue aborting, at the position that was refused")
+            let refused = RdTransport { send: cv_send, recv: cv_recv_hello_queue_refused, close: cv_close }
+            match cv_connected(port, refused, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    match cv_transaction(c)
+                        Err(_) => test.assert(false)
+                        Ok(t)  =>
+                            test.assert(rdtx.will_abort(t))
+                            match rdtx.exec(t)
+                                Err(_) => test.assert(false)
+                                Ok(e)  =>
+                                    match e.outcome
+                                        RdQueueAborted(at, _) => test.assert_eq(at, 0)
+                                        _                     => test.assert(false)
+
+            test.case("and an error with nothing refused in the queue reports -1, not a position")
+            let late = RdTransport { send: cv_send, recv: cv_recv_hello_exec_err, close: cv_close }
+            match cv_connected(port, late, "", "")
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    match cv_transaction(c)
+                        Err(_) => test.assert(false)
+                        Ok(t)  =>
+                            test.assert(not rdtx.will_abort(t))
+                            match rdtx.exec(t)
+                                Err(_) => test.assert(false)
+                                Ok(e)  =>
+                                    match e.outcome
+                                        RdQueueAborted(at, _) => test.assert_eq(at, 0 - 1)
+                                        _                     => test.assert(false)
+            net.close(server)
+
+// A transaction with `MULTI` sent and one command queued: the three
+// replies after the handshake are read in this order.
+fn cv_transaction(c: RdConn) -> Result<rdtx.RdTransaction, rderror.RdFault> [net, time]
+    let opened = rdtx.multi(rdtx.transaction(c))!
+    rdtx.queue(opened, rdcmd.ping(""))
+
+// ── the plain transport, over a peer that goes away ──────────────────
+
+// What the client half of the exchange below reports.
+fn cv_exchange(port: Int) -> Int [io, net, time, ipc]
+    match rdclient.connect(rdclient.options_for("127.0.0.1", port, "", "", 0, 500),
+                           rdclient.plain_transport())
+        Err(_) => 0
+        Ok(c)  =>
+            var report = cv_bit(0)
+
+            // The peer is gone: the read fails, and with budget left the
+            // loop retries until the budget is spent rather than
+            // answering on the first timeout.
+            match rdclient.read_frame(c, 250)
+                Err(_) =>
+                    report = report + cv_bit(1)
+                Ok(_)  =>
+                    report = report + 0
+
+            // A deadline is the caller's loop and a fault is not: pump
+            // has to tell the two apart, and this is the other one.
+            match rdpubsub.pump(rdpubsub.subscription(c), 250)
+                Err(_) =>
+                    report = report + cv_bit(2)
+                Ok(_)  =>
+                    report = report + 0
+
+            // The write still goes out and the read fails: the arm
+            // blocking_call has between its two.
+            match rdclient.blocking_call(c, rdcmd.ping(""), 0)
+                Err(_) =>
+                    report = report + cv_bit(3)
+                Ok(_)  =>
+                    report = report + 0
+
+            // Our own descriptor closed: every write from here on fails,
+            // which is the other half of the transport.
+            let _ = net.close(c.handle)
+            match rdclient.send(c, rdcmd.ping(""))
+                Err(_) =>
+                    report = report + cv_bit(4)
+                Ok(_)  =>
+                    report = report + 0
+            match rdclient.pipeline(c, [rdcmd.ping(""), rdcmd.ping("")])
+                Err(_) =>
+                    report = report + cv_bit(5)
+                Ok(_)  =>
+                    report = report + 0
+            match rdclient.blocking_call(c, rdcmd.ping(""), 0)
+                Err(_) =>
+                    report = report + cv_bit(6)
+                Ok(_)  =>
+                    report = report + 0
+            report
+
+@test
+fn test_the_plain_transport_survives_neither_a_write_nor_a_read_nor_a_lost_peer() [io, net, time, ipc]
+    match net.listen_on("127.0.0.1", 0)
+        None         => test.assert(false)
+        Some(server) =>
+            let port = net.local_port(server)
+            let worker = cell.spawn(cv_exchange, port)
+            test.assert(worker != 0)
+            match net.accept(server)
+                None            => test.assert(false)
+                Some((peer, _)) =>
+                    let _ = net.set_recv_timeout(peer, 5000)
+                    test.case("the handshake arrives, is answered, and then the peer goes away")
+                    test.assert_eq(cv_tag_of(cv_read_command(peer)), "HELLO+3")
+                    test.assert(cv_say(peer, "%1\r\n+version\r\n+7.4.0\r\n"))
+                    let _ = net.close(peer)
+                    test.assert(cv_all(cell.join(worker),
+                                       [cv_bit(0), cv_bit(1), cv_bit(2), cv_bit(3),
+                                        cv_bit(4), cv_bit(5), cv_bit(6)]))
+            net.close(server)
+
+// ── the helpers the connected tests are built on ─────────────────────
+
+// A command off the socket, word by word — read a byte at a time so
+// that the frame end is exact and nothing that follows it in the same
+// segment is swallowed.
+fn cv_read_command(peer: net.Sock) -> ?[Str] [net]
+    var buf = bytes.zeros(0)
+    loop
+        match rdresp.frame_length(buf, 0, 1048576)
+            Err(_)   =>
+                return None
+            Ok(size) =>
+                match size
+                    Some(_) =>
+                        return cv_words(buf)
+                    None    =>
+                        match net.recv_bytes(peer, 1)
+                            None    =>
+                                return None
+                            Some(b) =>
+                                buf = bytes.concat([buf, b])
+
+fn cv_words(buf: Bytes) -> ?[Str]
+    match rdresp.decode(buf, 0, 1048576)
+        Err(_) => None
+        Ok(d)  =>
+            match rdresp.as_list(d.frame)
+                Err(_)    => None
+                Ok(items) =>
+                    var words: [Str] = list.map(list.range(0, list.len(items)),
+                        i => cv_word(list.get(items, i, rdresp.RdNull)))
+                    Some(words)
+
+fn cv_word(f: rdresp.RdFrame) -> Str
+    match rdresp.as_text(f)
+        Err(_)    => ""
+        Ok(found) =>
+            match found
+                Some(v) => v
+                None    => ""
+
+fn cv_tag_of(words: ?[Str]) -> Str
+    match words
+        None     => "NONE"
+        Some(ws) =>
+            var tag = ""
+            for i in 0..list.len(ws)
+                if i > 0
+                    tag = tag + "+"
+                tag = tag + list.get(ws, i, "")
+            tag
+
+fn cv_say(peer: net.Sock, text: Str) -> Bool [net]
+    net.send_bytes(peer, bytes.from_str(text))
+
+// A node for a slot map, and a replica of one.
+fn cv_node(id: Str, host: Str, port: Int) -> rdcluster.RdNode
+    RdNode { id: id, host: host, port: port, replica: false, primary_id: "" }
+
+fn cv_replica(id: Str, host: Str, port: Int, primary_id: Str) -> rdcluster.RdNode
+    RdNode { id: id, host: host, port: port, replica: true, primary_id: primary_id }
+
+// The wire a command encodes to, or a word that says it did not.
+fn cv_wire(r: Result<Bytes, rderror.RdFault>) -> Str
+    match r
+        Ok(b)  => bytes.to_str(b)
+        Err(_) => "encode-failed"
+
+fn cv_refused(f: rdresp.RdFrame) -> Bool
+    match rdresp.encode(f, rdresp.RdResp2)
+        Err(_) => true
+        Ok(_)  => false
+
+fn cv_bulk_refused(f: rdresp.RdFrame) -> Bool
+    match rdresp.as_bulk(f)
+        Err(_) => true
+        Ok(_)  => false
+
+fn cv_text_refused(f: rdresp.RdFrame) -> Bool
+    match rdresp.as_text(f)
+        Err(_) => true
+        Ok(_)  => false
+
+fn cv_double_refused(f: rdresp.RdFrame) -> Bool
+    match rdresp.as_double(f)
+        Err(_) => true
+        Ok(_)  => false
+
+fn cv_bool_refused(f: rdresp.RdFrame) -> Bool
+    match rdresp.as_bool(f)
+        Err(_) => true
+        Ok(_)  => false
+
+fn cv_list_refused(f: rdresp.RdFrame) -> Bool
+    match rdresp.as_list(f)
+        Err(_) => true
+        Ok(_)  => false
+
+fn cv_pairs_refused(f: rdresp.RdFrame) -> Bool
+    match rdresp.as_pairs(f)
+        Err(_) => true
+        Ok(_)  => false

@@ -1,8 +1,6 @@
 // rdcluster.nv — the key slot, the slot map, and the two redirections
 // that are instructions rather than errors.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A CLUSTER CLIENT IS A ROUTING TABLE AND TWO REDIRECTIONS, and every
 // one of the three is a place a client is quietly wrong.
 //
@@ -19,17 +17,19 @@
 //
 // crc-nv publishes CCITT-FALSE and MODBUS and has no public
 // constructor taking a parameter set, so XMODEM cannot be built from
-// its surface and the table is here.  The manifest names the row that
-// would change that.
+// its surface and the arithmetic is written out here.  The manifest
+// names the row that would change that.
 //
 // A HASH TAG OVERRIDES THE KEY.  `user:{42}:name` hashes `42` and not
 // the whole key, which is how a caller puts related keys on one node
 // so a multi-key command can touch them.  The rule is exact and
 // narrow: the FIRST `{`, then the FIRST `}` AFTER it, and the content
 // between them must be NON-EMPTY — otherwise the whole key is hashed.
-// A client that implemented "anything between braces" gets
-// `foo{}{bar}` wrong, and a client that took the LAST `}` gets
-// `{a}b{c}` wrong.  Both produce a client that mostly works.
+// The first match decides even when it is empty: `foo{}{bar}`
+// hashes the whole key, never `bar`.  A client that keeps looking past
+// an empty pair gets `foo{}{bar}` wrong, and a client that took the
+// LAST `}` gets `{a}b{c}` wrong.  Both produce a client that mostly
+// works.
 //
 // `MOVED` AND `ASK` ARE DIFFERENT AND CONFUSING THEM IS A BUG THAT
 // SURVIVES TESTING.
@@ -70,12 +70,12 @@ use rderror
 //     println("${rdcluster.slot_count()}")
 // ```
 pub fn slot_count() -> Int
-    todo("redis-nv.rdcluster.slot_count")
+    16384
 
 // The slot a key belongs to.
 //
 // `CRC16-XMODEM(hash_tag_of(key)) mod 16384` — see the module comment
-// for why the CRC variant matters and why the table is here rather
+// for why the CRC variant matters and why the routine is here rather
 // than in crc-nv.
 //
 // ```novo
@@ -86,7 +86,7 @@ pub fn slot_count() -> Int
 //     println("${rdcluster.key_slot(bytes.from_str("foo"))}")
 // ```
 pub fn key_slot(key: Bytes) -> Int
-    todo("redis-nv.rdcluster.key_slot")
+    crc16_xmodem(hash_tag(key)) % slot_count()
 
 // The part of a key that is hashed: the content of the first
 // non-empty `{...}`, or the whole key.
@@ -104,7 +104,24 @@ pub fn key_slot(key: Bytes) -> Int
 //     println("${bytes.len(rdcluster.hash_tag(bytes.from_str("user:{42}:name")))}")
 // ```
 pub fn hash_tag(key: Bytes) -> Bytes
-    todo("redis-nv.rdcluster.hash_tag")
+    let n = bytes.len(key)
+    var i = 0
+    while i < n
+        if (bytes.byte_at(key, i) ?? 0) == 123
+            var j = i + 1
+            while j < n and (bytes.byte_at(key, j) ?? 0) != 125
+                j += 1
+            // An unclosed `{` is not a tag: the whole key is hashed.
+            if j >= n
+                break
+            // An EMPTY pair is not a tag either, and the rule stops at
+            // it: the first `{`/`}` match decides, empty or not, so
+            // `foo{}{bar}` hashes the whole key.
+            if j > i + 1
+                return bytes.slice(key, i + 1, j)
+            break
+        i += 1
+    bytes.clone(key)
 
 // CRC-16/XMODEM over these bytes.
 //
@@ -121,7 +138,25 @@ pub fn hash_tag(key: Bytes) -> Bytes
 //     println("${rdcluster.crc16_xmodem(bytes.from_str("123456789"))}")
 // ```
 pub fn crc16_xmodem(data: Bytes) -> Int
-    todo("redis-nv.rdcluster.crc16_xmodem")
+    var crc = 0
+    var i = 0
+    let n = bytes.len(data)
+    while i < n
+        // MSB-first: the byte is folded into the TOP half of the
+        // register, then eight shifts walk the register out of its
+        // left end.  The other half of the XMODEM definition — initial
+        // value 0x0000, no reflection, no final xor — is that `crc`
+        // starts at zero and is answered as it stands.
+        crc = crc ^ ((bytes.byte_at(data, i) ?? 0) << 8)
+        var bit = 0
+        while bit < 8
+            if (crc & 0x8000) != 0
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else
+                crc = (crc << 1) & 0xFFFF
+            bit += 1
+        i += 1
+    crc
 
 // True when every key in this command is in the same slot.
 //
@@ -139,7 +174,16 @@ pub fn crc16_xmodem(data: Bytes) -> Int
 //     println("${rdcluster.same_slot(rdcmd.command_text(["PING"], [], ""))}")
 // ```
 pub fn same_slot(c: rdcmd.RdCommand) -> Bool
-    todo("redis-nv.rdcluster.same_slot")
+    let keys = rdcmd.keys_of(c)
+    if list.len(keys) <= 1
+        return true
+    let first = key_slot(key_at(keys, 0))
+    var i = 1
+    while i < list.len(keys)
+        if key_slot(key_at(keys, i)) != first
+            return false
+        i += 1
+    true
 
 // The slot a command routes to, or `None` when it touches no keys or
 // straddles slots.
@@ -149,7 +193,16 @@ pub fn same_slot(c: rdcmd.RdCommand) -> Bool
 // situations behind one answer, which is why `same_slot` exists
 // beside this rather than being folded into it.
 pub fn command_slot(c: rdcmd.RdCommand) -> ?Int
-    todo("redis-nv.rdcluster.command_slot")
+    let keys = rdcmd.keys_of(c)
+    if list.len(keys) == 0
+        return None
+    let first = key_slot(key_at(keys, 0))
+    var i = 1
+    while i < list.len(keys)
+        if key_slot(key_at(keys, i)) != first
+            return None
+        i += 1
+    Some(first)
 
 // ── the map ──────────────────────────────────────────────────────────
 
@@ -179,6 +232,38 @@ pub struct RdSlotMap
     range_last: [Int]
     range_owner: [Int]
 
+// The byte at index `i` of a key list, or an empty key past the end.
+//
+// A default rather than an unwrap: the callers below have already
+// established that the index is inside the list, and a helper that
+// answered `?Bytes` would put an unreachable `else` at each of them.
+fn key_at(keys: [Bytes], i: Int) -> Bytes
+    bytes.clone(list.get(keys, i, bytes.zeros(0)))
+
+// A node that stands for "no node".
+//
+// What `list.get` answers for an owner index that is outside the
+// node list — a corrupt table rather than an ordinary state, but one
+// that must answer a node rather than panic in the middle of routing.
+fn no_node() -> RdNode
+    RdNode { id: "", host: "", port: 0, replica: false, primary_id: "" }
+
+// A copy of a node, so a node read out of a map can be answered
+// without handing the caller a reference into the map's own list.
+fn clone_node(n: RdNode) -> RdNode
+    RdNode { id: str.clone(n.id), host: str.clone(n.host), port: n.port, replica: n.replica,
+           primary_id: str.clone(n.primary_id) }
+
+// The index of the node at this address, or -1.
+fn node_index_of(m: RdSlotMap, host: Str, port: Int) -> Int
+    var i = 0
+    while i < list.len(m.nodes)
+        let n = list.get(m.nodes, i, no_node())
+        if n.port == port and n.host == host
+            return i
+        i += 1
+    -1
+
 // An empty map — what a client starts with, and what makes its first
 // command go anywhere and learn from the `MOVED`.
 //
@@ -190,7 +275,11 @@ pub struct RdSlotMap
 //     println("${list.len(rdcluster.empty_map().nodes)}")
 // ```
 pub fn empty_map() -> RdSlotMap
-    todo("redis-nv.rdcluster.empty_map")
+    var no_nodes: [RdNode] = []
+    var no_first: [Int] = []
+    var no_last: [Int] = []
+    var no_owner: [Int] = []
+    RdSlotMap { nodes: no_nodes, range_first: no_first, range_last: no_last, range_owner: no_owner }
 
 // `CLUSTER SHARDS` — the modern topology command.
 //
@@ -199,11 +288,11 @@ pub fn empty_map() -> RdSlotMap
 // less precisely.  A client that has only `CLUSTER SLOTS` available
 // falls back, which is why both are here.
 pub fn cluster_shards() -> rdcmd.RdCommand
-    todo("redis-nv.rdcluster.cluster_shards")
+    rdcmd.command_text(["CLUSTER", "SHARDS"], [], "")
 
 // `CLUSTER SLOTS` — the older topology command.
 pub fn cluster_slots() -> rdcmd.RdCommand
-    todo("redis-nv.rdcluster.cluster_slots")
+    rdcmd.command_text(["CLUSTER", "SLOTS"], [], "")
 
 // `ASKING` — the one-shot prefix an `ASK` redirection requires.
 //
@@ -212,7 +301,7 @@ pub fn cluster_slots() -> rdcmd.RdCommand
 // sent it once and then several commands has one routed and the rest
 // bounced.
 pub fn asking() -> rdcmd.RdCommand
-    todo("redis-nv.rdcluster.asking")
+    rdcmd.command_text(["ASKING"], [], "")
 
 // `READONLY` — allow reads on a replica connection.
 //
@@ -220,12 +309,21 @@ pub fn asking() -> rdcmd.RdCommand
 // it, reads are served from the replica and may be STALE, which is
 // the trade a caller is making and should make on purpose.
 pub fn readonly() -> rdcmd.RdCommand
-    todo("redis-nv.rdcluster.readonly")
+    rdcmd.command_text(["READONLY"], [], "")
 
 // Build a map from a `CLUSTER SHARDS` or `CLUSTER SLOTS` reply.
+//
+// `reply_is_shards` says which of the two replies the three lists
+// were read from — the two spell their nodes and ranges differently
+// and a caller that is refreshing may want to record which it used —
+// but the map they build is the same shape either way, so nothing
+// here branches on it.
 pub fn map_of_reply(reply_is_shards: Bool, nodes: [RdNode], range_first: [Int], range_last: [Int],
                     range_owner: [Int]) -> RdSlotMap
-    todo("redis-nv.rdcluster.map_of_reply")
+    RdSlotMap { nodes: nodes,
+        range_first: range_first,
+        range_last: range_last,
+        range_owner: range_owner }
 
 // The node that owns a slot, or `None` when the map does not cover
 // it.
@@ -242,14 +340,29 @@ pub fn map_of_reply(reply_is_shards: Bool, nodes: [RdNode], range_first: [Int], 
 //         None    => println("send it anywhere and learn")
 // ```
 pub fn owner_of(m: RdSlotMap, slot: Int) -> ?RdNode
-    todo("redis-nv.rdcluster.owner_of")
+    var i = 0
+    while i < list.len(m.range_first)
+        let first = list.get(m.range_first, i, 0)
+        let last = list.get(m.range_last, i, 0)
+        if slot >= first and slot <= last
+            let owner = list.get(m.range_owner, i, -1)
+            if owner < 0 or owner >= list.len(m.nodes)
+                return None
+            return Some(clone_node(list.get(m.nodes, owner, no_node())))
+        i += 1
+    None
 
 // The replicas of the node that owns a slot.
 //
 // What a client spreading reads across replicas picks from, having
 // sent `READONLY` and accepted staleness.
 pub fn replicas_of(m: RdSlotMap, slot: Int) -> [RdNode]
-    todo("redis-nv.rdcluster.replicas_of")
+    let Some(owner) = owner_of(m, slot) else return []
+    var out: [RdNode] = []
+    for n in m.nodes
+        if n.replica and n.primary_id == owner.id
+            out = list.push(out, clone_node(n))
+    out
 
 // ── the two redirections ─────────────────────────────────────────────
 
@@ -281,7 +394,10 @@ pub enum RdRedirect
 //         RdNoRedirect           => println("not a redirection")
 // ```
 pub fn redirect_of(f: rderror.RdFault) -> RdRedirect
-    todo("redis-nv.rdcluster.redirect_of")
+    match f
+        RdMoved(slot, host, port) => RdFollowMoved(host: str.clone(host), port: port, slot: slot)
+        RdAsk(slot, host, port)   => RdFollowAsk(host: str.clone(host), port: port, slot: slot)
+        _                         => RdNoRedirect
 
 // True when following this redirection requires an `ASKING` first.
 //
@@ -296,7 +412,9 @@ pub fn redirect_of(f: rderror.RdFault) -> RdRedirect
 //     println("${rdcluster.needs_asking(rdcluster.RdFollowAsk(host: "h", port: 1, slot: 1))}")
 // ```
 pub fn needs_asking(r: RdRedirect) -> Bool
-    todo("redis-nv.rdcluster.needs_asking")
+    match r
+        RdFollowAsk(_, _, _) => true
+        _                    => false
 
 // True when following this redirection should update the slot map.
 //
@@ -305,13 +423,61 @@ pub fn needs_asking(r: RdRedirect) -> Bool
 // other is exactly the bug, and two calls are harder to half-write
 // than two fields of one answer.
 pub fn updates_map(r: RdRedirect) -> Bool
-    todo("redis-nv.rdcluster.updates_map")
+    match r
+        RdFollowMoved(_, _, _) => true
+        _                      => false
 
 // The map with this slot pointed at this node.
 //
 // Only ever called for a `MOVED` — `updates_map` is the guard.
+//
+// A MOVED is authoritative about ONE slot and says nothing about the
+// rest of the range that covered it, so a range spanning more than
+// the slot is SPLIT: the slot itself is reassigned and the parts
+// either side keep their old owner.  Repointing the whole range would
+// hand this node every other slot in it, on the strength of a
+// redirection for one key.
 pub fn with_moved(m: RdSlotMap, slot: Int, host: Str, port: Int) -> RdSlotMap
-    todo("redis-nv.rdcluster.with_moved")
+    // A copy: the node list this map hands back is built here, and the
+    // map the caller passed in is a value it still holds.
+    var nodes = list.clone(m.nodes)
+    var index = node_index_of(m, host, port)
+    if index < 0
+        index = list.len(nodes)
+        nodes = list.push(nodes, RdNode { id: "", host: host, port: port, replica: false,
+                                        primary_id: "" })
+
+    var firsts: [Int] = []
+    var lasts: [Int] = []
+    var owners: [Int] = []
+    var covered = false
+    for i in 0..list.len(m.range_first)
+        let first = list.get(m.range_first, i, 0)
+        let last = list.get(m.range_last, i, 0)
+        let owner = list.get(m.range_owner, i, -1)
+        if slot < first or slot > last
+            firsts = list.push(firsts, first)
+            lasts = list.push(lasts, last)
+            owners = list.push(owners, owner)
+        else
+            covered = true
+            if first < slot
+                firsts = list.push(firsts, first)
+                lasts = list.push(lasts, slot - 1)
+                owners = list.push(owners, owner)
+            firsts = list.push(firsts, slot)
+            lasts = list.push(lasts, slot)
+            owners = list.push(owners, index)
+            if last > slot
+                firsts = list.push(firsts, slot + 1)
+                lasts = list.push(lasts, last)
+                owners = list.push(owners, owner)
+    if not covered
+        firsts = list.push(firsts, slot)
+        lasts = list.push(lasts, slot)
+        owners = list.push(owners, index)
+
+    RdSlotMap { nodes: nodes, range_first: firsts, range_last: lasts, range_owner: owners }
 
 // How many redirections to follow before giving up.
 //
@@ -328,4 +494,4 @@ pub fn with_moved(m: RdSlotMap, slot: Int, host: Str, port: Int) -> RdSlotMap
 //     println("${rdcluster.redirect_limit()}")
 // ```
 pub fn redirect_limit() -> Int
-    todo("redis-nv.rdcluster.redirect_limit")
+    5

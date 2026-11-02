@@ -1,10 +1,6 @@
 // rdhost_tests.nv — the command builder, and the four modules that
 // connect, asserted where they are values rather than exchanges.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: redis-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // WHAT IS ASSERTABLE WITH NO SERVER.  Building a command performs
 // nothing, so every typed command can be asserted for its name, its
 // key positions and its encoding.  The script cache is a value and so
@@ -205,12 +201,12 @@ fn test_a_script_is_sent_by_digest_and_falls_back() [io]
     test.case("a fresh cache knows nothing and has fallen back nowhere")
     let c = rdscript.cache()
     test.assert(c.fallbacks == 0)
-    test.assert(rdscript.is_known(c, s.sha) == false)
+    test.assert(not rdscript.is_known(c, s.sha))
 
     test.case("remembering makes it known and forgetting counts a fallback")
     test.assert(rdscript.is_known(rdscript.remember(c, s.sha), s.sha))
     test.assert(rdscript.forget(rdscript.remember(c, s.sha), s.sha).fallbacks == 1)
-    test.assert(rdscript.is_known(rdscript.invalidate(rdscript.remember(c, s.sha)), s.sha) == false)
+    test.assert(not rdscript.is_known(rdscript.invalidate(rdscript.remember(c, s.sha)), s.sha))
 
     test.case("both call shapes exist, and the digest-only one cannot fall back")
     test.assert(rdcmd.name_of(rdscript.evalsha(s)) == "EVALSHA")
@@ -238,7 +234,7 @@ fn test_exec_has_three_outcomes_and_a_null_is_not_a_failure() [io]
     // an empty result silently drops the write.
     test.case("an error inside a successful EXEC is still an error")
     test.assert(rdtx.reply_failed(rdresp.RdError(v: "WRONGTYPE")))
-    test.assert(rdtx.reply_failed(rdresp.RdInt(v: 1)) == false)
+    test.assert(not rdtx.reply_failed(rdresp.RdInt(v: 1)))
 
     test.case("the failed positions of a clean run are none")
     test.assert(list.len(rdtx.failed_positions(rdtx.RdExecuted(replies: []))) == 0)
@@ -254,11 +250,11 @@ fn test_a_resp2_subscription_needs_a_second_connection() [io]
     // refusing every other command.
     test.case("only a handful of commands survive a subscribe")
     test.assert(rdpubsub.allowed_while_subscribed(rdcmd.ping("")))
-    test.assert(rdpubsub.allowed_while_subscribed(rdcmd.get(bytes.from_str("k"))) == false)
+    test.assert(not rdpubsub.allowed_while_subscribed(rdcmd.get(bytes.from_str("k"))))
 
     test.case("a confirmation is not a message, which is the decode people skip")
-    test.assert(rdpubsub.is_message(rdpubsub.RdSubscribeAck(kind: "subscribe",
-                                                            channel: "c", count: 1)) == false)
+    test.assert(not rdpubsub.is_message(rdpubsub.RdSubscribeAck(kind: "subscribe",
+                                                                channel: "c", count: 1)))
     test.assert(rdpubsub.is_message(rdpubsub.RdChannelMessage(channel: "c",
                                                               payload: bytes.zeros(0))))
 
@@ -271,7 +267,7 @@ fn test_a_resp2_subscription_needs_a_second_connection() [io]
                                                             payload: bytes.zeros(0))))
 
     test.case("an unrecognised push is carried rather than dropped")
-    test.assert(rdpubsub.is_message(rdpubsub.RdOtherPush(frame: rdresp.RdPush(v: []))) == false)
+    test.assert(not rdpubsub.is_message(rdpubsub.RdOtherPush(frame: rdresp.RdPush(v: []))))
 
     test.case("a push decodes by its FIRST element")
     match rdpubsub.of_push(rdresp.RdPush(v: []))
@@ -325,7 +321,7 @@ fn test_the_connected_surface_is_named_where_a_caller_would_reach_it() [io, net,
 
             test.case("the subscription, which the caller pumps")
             let s = rdpubsub.subscription(c)
-            test.assert(rdpubsub.requires_second_connection(c) == false)
+            test.assert(not rdpubsub.requires_second_connection(c))
             match rdpubsub.subscribe(s, ["c"])
                 Err(_) => test.assert(true)
                 Ok(s2) =>
@@ -349,7 +345,7 @@ fn test_the_connected_surface_is_named_where_a_caller_would_reach_it() [io, net,
             test.case("and the transaction, whose watches clear themselves")
             let t = rdtx.transaction(c)
             test.assert(list.len(rdtx.watching(t)) == 0)
-            test.assert(rdtx.will_abort(t) == false)
+            test.assert(not rdtx.will_abort(t))
             match rdtx.watch(t, [bytes.from_str("k")])
                 Err(_) => test.assert(true)
                 Ok(t2) =>
