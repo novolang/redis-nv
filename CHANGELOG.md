@@ -5,7 +5,7 @@ All notable changes to redis-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased — 2026-10-13
+## 0.1.0 — 2026-11-03
 
 ### Fixed
 
@@ -20,6 +20,8 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
   case in `tests/rdcluster_tests.nv` that asserted `bar` now asserts
   the whole key, its slot, and `foo{bar}{zap}` hashing `bar`.
 - A reply nested more than 128 levels deep, a line that exceeds the frame ceiling without ending, and a bulk length near the largest Int are refused or awaited instead of recursing without bound, buffering without bound or overflowing the offset sum.
+
+This release requires novo 0.23.0 or later.
 
 ## 0.1.0 — 2026-10-13
 
