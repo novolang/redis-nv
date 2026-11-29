@@ -1,6 +1,6 @@
 [package]
 name        = "redis-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "A Redis client with RESP2 and RESP3 as a codec that performs nothing: every frame type including the push type and attributes, typed commands for the string, hash, list, set, sorted-set and stream families beside a generic escape hatch, pipelining, pub/sub as a value the host pumps, MULTI/EXEC, EVAL with local SHA caching, and cluster redirection."
 license     = "Apache-2.0"
 
@@ -30,7 +30,7 @@ category    = "databases"
 tags        = ["redis", "resp", "resp3", "cache", "pubsub", "cluster", "valkey", "native-port"]
 repository  = "https://github.com/novolang/redis-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.3"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -50,14 +50,8 @@ novo        = ">= 0.23.0"
 # of what this package uses it for.
 crypto-nv = "^0.1.1"
 
-# NOT crc-nv, and the absence is a gap in crc-nv rather than a design
-# decision here.  Redis Cluster's key slot is CRC-16/XMODEM — poly
-# 0x1021, init 0x0000, no reflection, no final xor — mod 16384.
-# crc-nv publishes CRC-16/CCITT-FALSE, which is the SAME polynomial
-# with an initial value of 0xffff, and CRC-16/MODBUS, which is a
-# different polynomial reflected; neither is XMODEM, and crc-nv has no
-# public constructor taking a parameter set, so XMODEM cannot be built
-# from its surface.  `rdcluster.key_slot` therefore carries the table,
-# and the row this asks for is a `crc.custom(poly, init, xor_out,
-# width, reflected)` on crc-nv — after which this package takes the
-# dependency and deletes its table.  The README says so.
+# crc-nv, FOR THE KEY SLOT.  Redis Cluster's key slot is CRC-16/XMODEM —
+# poly 0x1021, init 0x0000, no reflection, no final xor — mod 16384, and
+# `crc.crc16_xmodem()` is that parameter set.  `rdcluster.crc16_xmodem`
+# is one call of its `checksum`.
+crc-nv = "^0.2.0"

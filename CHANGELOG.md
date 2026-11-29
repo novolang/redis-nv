@@ -5,6 +5,13 @@ All notable changes to redis-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- `rdcluster.crc16_xmodem` calls `crc.crc16_xmodem().checksum` of crc-nv 0.2.0 in place of its own bitwise loop; the 16-bit one-shot checksum builds no table. No signature and no answer changed. The dependency is `crc-nv = "^0.2.0"` and the `novo` floor is `>= 0.26.3`.
+- Internal: the calls of `push_bytes` in `rdcmd` pass their `var` argument with the `var` marker, so the package builds with no E2050 warning.
+
 ## 0.1.0 — 2026-11-03
 
 ### Fixed

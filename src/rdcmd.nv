@@ -193,8 +193,8 @@ fn pair_tail(var tail: [Bytes], first: [Bytes], second: [Bytes]) -> [Bytes]
     let m = list.len(second)
     let count = math.min(m, n)
     while i < count
-        tail = push_bytes(tail, list.get(first, i, bytes.zeros(0)))
-        tail = push_bytes(tail, list.get(second, i, bytes.zeros(0)))
+        tail = push_bytes(var tail, list.get(first, i, bytes.zeros(0)))
+        tail = push_bytes(var tail, list.get(second, i, bytes.zeros(0)))
         i += 1
     tail
 
@@ -617,7 +617,7 @@ pub fn zadd(key: Bytes, scores: [Float], members: [Bytes], mode: RdSetMode) -> R
     let count = math.min(m, n)
     while i < count
         tail = push_float(var tail, list.get(scores, i, 0.0))
-        tail = push_bytes(tail, list.get(members, i, bytes.zeros(0)))
+        tail = push_bytes(var tail, list.get(members, i, bytes.zeros(0)))
         i += 1
     assemble("ZADD", tail, [1], "integer")
 
@@ -691,7 +691,7 @@ fn push_streams(var tail: [Bytes], keys: [Bytes], ids: [Str]) -> [Bytes]
     tail = push_word(var tail, "STREAMS")
     var i = 0
     while i < n
-        tail = push_bytes(tail, list.get(keys, i, bytes.zeros(0)))
+        tail = push_bytes(var tail, list.get(keys, i, bytes.zeros(0)))
         i += 1
     i = 0
     while i < n

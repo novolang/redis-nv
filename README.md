@@ -275,12 +275,8 @@ socket.** That is the path for a proxy, a capture reader and a test.
   behind `rdscript.digest_of`. SHA-1 is Redis's choice here and is not
   a security claim: the digest identifies a script in a cache this
   client filled.
-- [crc-nv](https://novo-lang.org/packages/crc-nv) is not a dependency.
-  It publishes CRC-16/CCITT-FALSE and CRC-16/MODBUS, and has no public
-  constructor taking a parameter set, so XMODEM cannot be built from
-  its surface. `rdcluster.crc16_xmodem` carries its own table. A
-  parameterised constructor on crc-nv is what would let this package
-  take the dependency and delete the table.
+- [crc-nv](https://novo-lang.org/packages/crc-nv) is the CRC-16/XMODEM
+  behind `rdcluster.crc16_xmodem`, through `crc.crc16_xmodem()`.
 - [postgres-nv](https://novo-lang.org/packages/postgres-nv) and
   [mysql-nv](https://novo-lang.org/packages/mysql-nv) are the same
   shape for a SQL server: a codec half that performs nothing and a

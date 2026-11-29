@@ -15,10 +15,8 @@
 // `tests/rdcluster_tests.nv` asserts it against the three vectors
 // Redis's own documentation publishes.
 //
-// crc-nv publishes CCITT-FALSE and MODBUS and has no public
-// constructor taking a parameter set, so XMODEM cannot be built from
-// its surface and the arithmetic is written out here.  The manifest
-// names the row that would change that.
+// crc-nv publishes the XMODEM parameter set as `crc.crc16_xmodem()`;
+// the 16-bit checksum of one message builds no table.
 //
 // A HASH TAG OVERRIDES THE KEY.  `user:{42}:name` hashes `42` and not
 // the whole key, which is how a caller puts related keys on one node
@@ -55,6 +53,7 @@
 // split the command itself rather than discovering the rule from an
 // error.
 
+use crc
 use rdcmd
 use rderror
 
@@ -75,8 +74,7 @@ pub fn slot_count() -> Int
 // The slot a key belongs to.
 //
 // `CRC16-XMODEM(hash_tag_of(key)) mod 16384` — see the module comment
-// for why the CRC variant matters and why the routine is here rather
-// than in crc-nv.
+// for why the CRC variant matters.
 //
 // ```novo
 // use rdcluster
@@ -138,25 +136,7 @@ pub fn hash_tag(key: Bytes) -> Bytes
 //     println("${rdcluster.crc16_xmodem(bytes.from_str("123456789"))}")
 // ```
 pub fn crc16_xmodem(data: Bytes) -> Int
-    var crc = 0
-    var i = 0
-    let n = bytes.len(data)
-    while i < n
-        // MSB-first: the byte is folded into the TOP half of the
-        // register, then eight shifts walk the register out of its
-        // left end.  The other half of the XMODEM definition — initial
-        // value 0x0000, no reflection, no final xor — is that `crc`
-        // starts at zero and is answered as it stands.
-        crc = crc ^ ((bytes.byte_at(data, i) ?? 0) << 8)
-        var bit = 0
-        while bit < 8
-            if (crc & 0x8000) != 0
-                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-            else
-                crc = (crc << 1) & 0xFFFF
-            bit += 1
-        i += 1
-    crc
+    crc.crc16_xmodem().checksum(data)
 
 // True when every key in this command is in the same slot.
 //
